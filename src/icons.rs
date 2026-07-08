@@ -1,5 +1,6 @@
 //! Iconos del tray dibujados por código (sin archivos de assets):
-//! - Idle: bocadillo de diálogo con líneas de texto (= dictado).
+//! - Idle: bocadillo de diálogo tachado con barra roja (= mic apagado,
+//!   no se está escuchando).
 //! - Grabando: botón de record clásico (círculo rojo con aro blanco).
 //! - Transcribiendo: círculo naranja con puntos suspensivos.
 //!
@@ -23,6 +24,15 @@ pub fn render_rgba(state: TrayState, size: u32) -> Vec<u8> {
                     sd_rect(x, y, 0.29 * s, cy - 0.030 * s, 0.29 * s + w * s, cy + 0.030 * s)
                 });
             }
+            // barra diagonal roja con halo claro: mic apagado, no se escucha
+            let a = (0.18 * s, 0.14 * s);
+            let b = (0.82 * s, 0.86 * s);
+            paint(&mut img, size, (235, 235, 235, 255), |x, y| {
+                sd_segment(x, y, a, b, 0.105 * s)
+            });
+            paint(&mut img, size, (222, 45, 45, 255), |x, y| {
+                sd_segment(x, y, a, b, 0.062 * s)
+            });
         }
         TrayState::Recording => {
             paint(&mut img, size, (245, 245, 245, 255), |x, y| {
@@ -71,6 +81,16 @@ fn sd_round_rect(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> 
     let ox = dx.max(0.0);
     let oy = dy.max(0.0);
     (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+/// Segmento de `a` a `b` con grosor `2r` (extremos redondeados).
+fn sd_segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
+    let (px, py) = (x - a.0, y - a.1);
+    let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+    let t = ((px * ex + py * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+    let dx = px - ex * t;
+    let dy = py - ey * t;
+    (dx * dx + dy * dy).sqrt() - r
 }
 
 fn sd_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {

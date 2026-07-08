@@ -17,7 +17,7 @@ impl ksni::Tray for SttTray {
 
     fn title(&self) -> String {
         match self.state {
-            TrayState::Idle => "Simple STT — listo (clic para dictar)".into(),
+            TrayState::Idle => "Simple STT — mic apagado (clic para dictar)".into(),
             TrayState::Recording => "Simple STT — grabando (clic para terminar)".into(),
             TrayState::Busy => "Simple STT — transcribiendo…".into(),
         }
