@@ -1,0 +1,304 @@
+use anyhow::Result;
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::audio::Recorder;
+use crate::config::{self, Config};
+use crate::inject;
+use crate::ipc;
+use crate::stt;
+
+pub enum Cmd {
+    Toggle,
+    Cancel,
+    Quit,
+    Status(UnixStream),
+    /// Tope de grabación alcanzado (con generación para ignorar timers viejos).
+    AutoStop(u64),
+    /// Transcripción terminada en el hilo de trabajo.
+    Done(u64, Result<String>),
+    /// Inyección de texto terminada (método usado o error).
+    Injected(Result<&'static str>),
+    /// Diagnóstico: inyecta un espacio y responde con el método usado.
+    SelfTest(UnixStream),
+    /// Suscriptor que recibe cada transcripción como línea (ventana de pruebas).
+    Watch(UnixStream),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Idle,
+    Recording,
+    Busy,
+}
+
+enum State {
+    Idle,
+    Recording,
+    Busy,
+}
+
+pub struct Daemon {
+    cfg: Config,
+    recorder: Recorder,
+    injector: inject::Injector,
+    engine: Option<Arc<stt::Engine>>,
+    state: State,
+    generation: u64,
+    tx: Sender<Cmd>,
+    set_tray: Box<dyn Fn(TrayState) + Send>,
+    watchers: Vec<UnixStream>,
+}
+
+impl Daemon {
+    pub fn new(
+        cfg: Config,
+        tx: Sender<Cmd>,
+        set_tray: Box<dyn Fn(TrayState) + Send>,
+    ) -> Result<Self> {
+        let recorder = Recorder::spawn()?;
+        let injector = inject::Injector::spawn()?;
+        let mut daemon = Self {
+            cfg,
+            recorder,
+            injector,
+            engine: None,
+            state: State::Idle,
+            generation: 0,
+            tx,
+            set_tray,
+            watchers: Vec::new(),
+        };
+        if daemon.cfg.preload_model {
+            daemon.load_engine()?;
+        }
+        Ok(daemon)
+    }
+
+    fn load_engine(&mut self) -> Result<()> {
+        if self.engine.is_some() {
+            return Ok(());
+        }
+        let model = config::ensure_model(&self.cfg)?;
+        eprintln!("Cargando modelo {} …", model.display());
+        let engine = stt::Engine::load(
+            &model,
+            &self.cfg.language,
+            self.cfg.effective_threads(),
+        )?;
+        self.engine = Some(Arc::new(engine));
+        eprintln!("Modelo cargado.");
+        Ok(())
+    }
+
+    /// Devuelve false cuando hay que salir.
+    pub fn handle(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::Toggle => match self.state {
+                State::Idle => self.start_recording(),
+                State::Recording => self.finish_recording(),
+                State::Busy => {
+                    self.notify("Simple STT", "Aún transcribiendo, espera un momento…");
+                }
+            },
+            Cmd::Cancel => {
+                if matches!(self.state, State::Recording) {
+                    self.generation += 1;
+                    self.recorder.cancel();
+                    self.state = State::Idle;
+                    (self.set_tray)(TrayState::Idle);
+                    self.notify("Simple STT", "Grabación descartada");
+                }
+            }
+            Cmd::AutoStop(generation) => {
+                if generation == self.generation
+                    && matches!(self.state, State::Recording)
+                {
+                    self.notify("Simple STT", "Tope de grabación alcanzado, transcribiendo…");
+                    self.finish_recording();
+                }
+            }
+            Cmd::Done(generation, result) => {
+                if generation != self.generation {
+                    return true; // resultado de una grabación cancelada
+                }
+                self.state = State::Idle;
+                (self.set_tray)(TrayState::Idle);
+                match result {
+                    Ok(text) if text.is_empty() => {
+                        self.notify("Simple STT", "No se detectó habla");
+                    }
+                    Ok(text) => {
+                        self.broadcast(&text);
+                        self.deliver(&text);
+                    }
+                    Err(e) => {
+                        eprintln!("error de transcripción: {e:#}");
+                        self.notify("Simple STT — error", &format!("{e:#}"));
+                    }
+                }
+            }
+            Cmd::Injected(result) => match result {
+                Ok("clipboard") => {
+                    self.notify(
+                        "Simple STT 📋",
+                        "No pude escribir directamente; el texto está en el portapapeles (Ctrl+V)",
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("inyección falló: {e:#}");
+                    self.notify(
+                        "Simple STT — error",
+                        &format!("No pude escribir el texto: {e:#}"),
+                    );
+                }
+            },
+            Cmd::SelfTest(stream) => {
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                self.injector
+                    .type_text(" ".to_string(), self.cfg.injection.clone(), reply_tx);
+                std::thread::spawn(move || {
+                    let msg = match reply_rx.recv_timeout(Duration::from_secs(30)) {
+                        Ok(Ok(method)) => format!("ok: método '{method}'"),
+                        Ok(Err(e)) => format!("err: {e:#}"),
+                        Err(_) => "err: sin respuesta del inyector en 30s (¿diálogo de permiso pendiente o hilo muerto?)".into(),
+                    };
+                    let mut stream = stream;
+                    let _ = writeln!(stream, "{msg}");
+                });
+            }
+            Cmd::Watch(stream) => {
+                self.watchers.push(stream);
+            }
+            Cmd::Status(mut stream) => {
+                let s = match self.state {
+                    State::Idle => "idle",
+                    State::Recording => "recording",
+                    State::Busy => "transcribing",
+                };
+                let _ = writeln!(stream, "{s}");
+            }
+            Cmd::Quit => {
+                ipc::cleanup_socket();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn start_recording(&mut self) {
+        if self.engine.is_none() {
+            self.notify("Simple STT", "Cargando modelo (primera vez)…");
+            if let Err(e) = self.load_engine() {
+                eprintln!("no pude cargar el modelo: {e:#}");
+                self.notify("Simple STT — error", &format!("Modelo: {e:#}"));
+                return;
+            }
+        }
+        self.generation += 1;
+        self.recorder.start();
+        self.state = State::Recording;
+        (self.set_tray)(TrayState::Recording);
+        self.notify("Simple STT 🔴", "Grabando… (mismo atajo para terminar)");
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        let max = self.cfg.max_seconds;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(max));
+            let _ = tx.send(Cmd::AutoStop(generation));
+        });
+    }
+
+    fn finish_recording(&mut self) {
+        let samples = match self.recorder.stop() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error al detener grabación: {e:#}");
+                self.state = State::Idle;
+                (self.set_tray)(TrayState::Idle);
+                return;
+            }
+        };
+        self.state = State::Busy;
+        (self.set_tray)(TrayState::Busy);
+        let engine = self.engine.clone().expect("engine cargado al grabar");
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("whisper".into())
+            .spawn(move || {
+                let result = engine.transcribe(&samples);
+                let _ = tx.send(Cmd::Done(generation, result));
+            })
+            .ok();
+    }
+
+    /// Envía la transcripción a los suscriptores `watch` (ventana de pruebas).
+    fn broadcast(&mut self, text: &str) {
+        let line = text.replace('\n', " ");
+        self.watchers
+            .retain(|s| writeln!(&mut (&*s), "{line}").is_ok());
+    }
+
+    fn deliver(&self, text: &str) {
+        if self.cfg.also_copy {
+            let _ = inject::via_clipboard(text);
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.injector
+            .type_text(text.to_string(), self.cfg.injection.clone(), reply_tx);
+        // Espera el resultado sin bloquear el bucle principal.
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(result) = reply_rx.recv() {
+                let _ = tx.send(Cmd::Injected(result));
+            }
+        });
+    }
+
+    fn notify(&self, summary: &str, body: &str) {
+        if !self.cfg.notifications {
+            return;
+        }
+        let _ = notify_rust::Notification::new()
+            .appname("simple-stt")
+            .summary(summary)
+            .body(body)
+            .timeout(notify_rust::Timeout::Milliseconds(2500))
+            .show();
+    }
+}
+
+/// Bucle principal compartido: consume comandos hasta Quit.
+pub fn run_loop(mut daemon: Daemon, rx: Receiver<Cmd>) {
+    while let Ok(cmd) = rx.recv() {
+        if !daemon.handle(cmd) {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_daemon() -> Result<()> {
+    let cfg = Config::load()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ipc::spawn_listener(tx.clone())?;
+    crate::hotkey_linux::spawn(tx.clone(), cfg.hotkey_linux.clone());
+    let tray = crate::tray_linux::spawn(tx.clone())?;
+    let set_tray: Box<dyn Fn(TrayState) + Send> =
+        Box::new(move |s| tray.set_state(s));
+    let daemon = Daemon::new(cfg, tx, set_tray)?;
+    eprintln!("simple-stt listo. Usa `simple-stt toggle` (Ctrl+Alt+M) para dictar.");
+    run_loop(daemon, rx);
+    ipc::cleanup_socket();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_daemon() -> Result<()> {
+    crate::tray_macos::run_daemon()
+}

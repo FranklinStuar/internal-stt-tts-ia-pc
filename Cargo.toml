@@ -1,0 +1,37 @@
+[package]
+name = "simple-stt"
+version = "0.1.0"
+edition = "2021"
+description = "Dictado por voz (STT) con whisper.cpp: tray + hotkey, escribe donde tengas el foco"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+dirs = "6"
+eframe = "0.33"
+enigo = "0.6"
+notify-rust = "4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+whisper-rs = "0.16"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+enigo = { version = "0.6", features = ["wayland", "libei_tokio", "x11rb"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = "0.24"
+global-hotkey = "0.8"
+tao = "0.34"
+whisper-rs = { version = "0.16", features = ["metal"] }
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+
+# enigo vendorizado con un parche que persiste el permiso del portal
+# RemoteDesktop entre sesiones (restore_token) — ver vendor/enigo/src/linux/libei.rs
+[patch.crates-io]
+enigo = { path = "vendor/enigo" }
