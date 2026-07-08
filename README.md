@@ -1,0 +1,124 @@
+# simple-stt
+
+Dictado por voz local (sin nube) que **escribe el texto donde tengas el foco**:
+un editor de notas, un input del navegador, la barra de direcciones… donde esté
+el cursor cuando invocas el atajo.
+
+- Motor: [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (mismo runtime
+  ggml de llama.cpp, especializado en voz) vía `whisper-rs`.
+- Modelo por defecto: `ggml-small-q5_1` (~190 MB, multilingüe, va bien en
+  español). Muy por debajo del límite de 1 GB.
+- Linux (probado en Manjaro + KDE Plasma Wayland) y macOS (Apple Silicon o
+  Intel, con aceleración Metal).
+- Icono en el tray con estado: ⚪ listo · 🔴 grabando · 🟠 transcribiendo.
+
+## Uso
+
+1. Deja el cursor donde quieras insertar el texto.
+2. Pulsa **Ctrl+Alt+M** (Linux) o **Cmd+Alt+M** (mac): empieza a grabar (icono rojo).
+3. Habla.
+4. Pulsa el atajo otra vez: transcribe y escribe el texto en el sitio del foco.
+
+El mismo binario es daemon y cliente:
+
+```
+simple-stt daemon    # arranca tray + micrófono (autoarranque ya configurado)
+simple-stt toggle    # inicia/detiene dictado (esto es lo que lanza el atajo)
+simple-stt cancel    # descarta la grabación en curso
+simple-stt status    # idle | recording | transcribing
+simple-stt quit      # cierra el daemon
+simple-stt selftest  # prueba la inyección (escribe un espacio donde esté el foco)
+simple-stt stt f.wav # transcribe un WAV y lo imprime (depuración)
+```
+
+## Instalación
+
+### Linux (Manjaro / KDE)
+
+```bash
+./install/linux.sh
+```
+
+Hace todo: compila, instala en `~/.local/bin`, descarga el modelo, registra el
+atajo global **Ctrl+Alt+M** en KDE, añade el daemon al autoarranque y lo deja
+corriendo. Para otro atajo: `SIMPLE_STT_SHORTCUT="Meta+D" ./install/linux.sh`.
+
+La primera vez KDE pide permiso de "control remoto" (portal RemoteDesktop,
+usado por libei): acéptalo. El permiso queda guardado (`~/.local/state/simple-stt/portal-token`)
+y no vuelve a preguntar — usamos un enigo vendorizado (`vendor/enigo`) con un
+parche que persiste el restore_token del portal.
+
+### macOS
+
+```bash
+./install/macos.sh
+```
+
+Compila con Metal, instala el LaunchAgent (autoarranque) y descarga el modelo.
+macOS pedirá permisos de **Micrófono** y **Accesibilidad** la primera vez —
+acéptalos en Ajustes del Sistema → Privacidad y seguridad. El hotkey global lo
+registra el propio daemon (`Cmd+Alt+M` por defecto).
+
+## Configuración
+
+`~/.config/simple-stt/config.toml` (opcional; valores por defecto razonables):
+
+En macOS la config vive en `~/Library/Application Support/simple-stt/config.toml`.
+El instalador la crea con `language = "es"`: fijar el idioma ahorra una pasada
+completa del encoder (~2× más rápido que `"auto"`).
+
+```toml
+# "auto" detecta idioma; "es" fuerza español (~2x más rápido)
+language = "es"
+
+# 0 = automático (núcleos físicos, máx 8)
+threads = 0
+
+# tope de grabación; al llegar transcribe solo
+max_seconds = 120
+
+# true = modelo cargado siempre (~300 MB RAM, respuesta inmediata)
+# false = carga al primer uso (menos RAM en reposo, primer dictado lento)
+preload_model = true
+
+# orden de métodos para escribir el texto
+injection = ["enigo", "wtype", "ydotool", "clipboard"]
+
+# copiar además cada transcripción al portapapeles
+also_copy = false
+
+notifications = true
+
+# solo macOS; formato: modificadores + tecla, p. ej. "Cmd+Shift+KeyD"
+hotkey_mac = "Cmd+Alt+M"
+
+# otro modelo (ruta y URL de descarga); debe ser formato ggml de whisper.cpp
+# model_path = "~/.local/share/simple-stt/models/ggml-base-q5_1.bin"
+# model_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"
+```
+
+### Modelos alternativos (todos < 1 GB)
+
+| Modelo               | Tamaño  | Nota                                    |
+|----------------------|---------|-----------------------------------------|
+| `ggml-base-q5_1`     | ~60 MB  | rápido, calidad justa                   |
+| `ggml-small-q5_1`    | ~190 MB | **por defecto** — buen español          |
+| `ggml-medium-q5_0`   | ~540 MB | mejor calidad, más lento en CPU         |
+
+URLs: `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<modelo>.bin`
+
+## Cómo escribe el texto (Linux Wayland)
+
+Prueba en orden: enigo (protocolo virtual-keyboard de Wayland → libei/portal
+RemoteDesktop → XWayland), luego `wtype`/`ydotool` si están instalados, y como
+último recurso deja el texto en el portapapeles y avisa para pegar con Ctrl+V.
+El orden es configurable (`injection`).
+
+## Eficiencia
+
+- Modelo cuantizado q5_1 + decodificación greedy (`best_of=1`).
+- whisper.cpp compilado con `-march=native` (SIMD del equipo) y en mac con
+  Metal (`use_gpu`).
+- Hilos limitados a núcleos físicos (hyperthreading empeora ggml).
+- El audio se captura a la tasa nativa del micro y se remuestrea a 16 kHz mono
+  solo al terminar.
