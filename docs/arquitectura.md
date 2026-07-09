@@ -50,6 +50,9 @@ pub enum Cmd {
     Injected(Result<&'static str>),// inyección terminada (método usado o error)
     SelfTest(UnixStream),          // inyecta un espacio y responde el método usado
     Watch(UnixStream),             // suscriptor persistente (ventana de pruebas)
+    Assist,                        // asistente: graba pregunta / termina / interrumpe respuesta
+    AssistDone(u64, bool),         // pipeline del asistente terminado (generación, éxito)
+    StopAll,                       // detiene todo: grabación, transcripción y respuesta
 }
 ```
 
@@ -60,6 +63,18 @@ Transiciones principales:
 - `Recording` + `Cancel` → descarta el audio → `Idle`.
 - `Busy` + `Toggle` → no cambia de estado; notifica "Aún transcribiendo, espera un momento…".
 - `Busy` + `Done` → difunde el texto a los watchers, lo entrega al inyector → `Idle`. Si el texto es vacío (silencio filtrado) notifica "No se detectó habla".
+
+### Modo asistente
+
+`Cmd::Assist` reutiliza la misma máquina: marca la grabación con el flag
+`Daemon.assist`, y en `Done` la transcripción, en vez de inyectarse, se pasa
+por stdin a `assist_cmd` (config) — un pipeline shell (`assist.py`, ver
+[asistente.md](asistente.md)) lanzado con `process_group(0)`. El pgid queda en
+`Daemon.speaking`; un nuevo `Cmd::Assist` mientras existe hace `kill(-pgid)` =
+interrumpir. `Cmd::StopAll` es el superconjunto: mata el pipeline, cancela la
+grabación y sube la generación para descartar cualquier transcripción en vuelo.
+El progreso se muestra en una única notificación que se va reemplazando (id
+fijo `STAGE_ID = 43121`, compartido con el `notify-send -r` de assist.py).
 
 ### El patrón de "generation"
 

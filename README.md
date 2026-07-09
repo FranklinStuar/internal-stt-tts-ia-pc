@@ -24,12 +24,22 @@ El mismo binario es daemon y cliente:
 ```
 simple-stt daemon    # arranca tray + micrófono (autoarranque ya configurado)
 simple-stt toggle    # inicia/detiene dictado (esto es lo que lanza el atajo)
+simple-stt assist    # pregunta al asistente de voz / interrumpe su respuesta
 simple-stt cancel    # descarta la grabación en curso
+simple-stt stop      # detiene todo: grabación, transcripción y respuesta
 simple-stt status    # idle | recording | transcribing
 simple-stt quit      # cierra el daemon
 simple-stt selftest  # prueba la inyección (escribe un espacio donde esté el foco)
 simple-stt stt f.wav # transcribe un WAV y lo imprime (depuración)
 ```
+
+## Asistente de voz
+
+**Ctrl+Alt+V**: haz una pregunta por voz y responde **hablando** (TTS local).
+Sabe conversar con contexto, buscar en web, generar canciones e imágenes,
+reproducir lo ya creado ("reproduce la cumbia del café") y abrir carpetas o
+archivos ("muéstrame los screenshots"). El mismo atajo interrumpe la
+respuesta. Detalles: [docs/asistente.md](docs/asistente.md).
 
 ## Voz (TTS)
 
@@ -97,6 +107,14 @@ notifications = true
 
 # solo macOS; formato: modificadores + tecla, p. ej. "Cmd+Shift+KeyD"
 hotkey_mac = "Cmd+Alt+M"
+
+# atajos Linux/KDE (cambiables también en Preferencias → Atajos → Simple STT)
+hotkey_linux = "Ctrl+Alt+M"
+hotkey_assist_linux = "Ctrl+Alt+V"
+
+# cerebro del asistente: recibe la pregunta por stdin y responde con audio
+# (ver docs/asistente.md)
+assist_cmd = '''/ruta/al/proyecto/assist.py'''
 
 # otro modelo (ruta y URL de descarga); debe ser formato ggml de whisper.cpp
 # model_path = "~/.local/share/simple-stt/models/ggml-base-q5_1.bin"
