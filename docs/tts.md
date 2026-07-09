@@ -14,7 +14,16 @@ mientras genera el resto en segundo plano.
 echo "texto largo" | ./speak.py                # por stdin
 ./speak.py --no-play "solo genera el archivo"
 ./speak.py --voice af_heart --lang en-us --speed 1.0 "English text."
+./speak.py --serve                             # servidor residente (modo "IA lista")
 ```
+
+**Servidor residente (`--serve`)**: deja el modelo cargado (~500 MB RAM) y
+escucha en `$XDG_RUNTIME_DIR/simple-stt-speak.sock`. Cualquier `./speak.py
+"texto"` posterior lo detecta y lo usa solo → se ahorra ~1 s de carga por
+frase. Protocolo: el cliente manda `JSON{text,voice,speed,lang}` + `\0` y
+queda leyendo hasta EOF; si el cliente muere (interrupción del asistente),
+el servidor lo nota por el socket y corta el audio. Lo gestiona el daemon
+con `simple-stt warm on|off` (`speak_server_cmd` en config).
 
 Todos los wav quedan en `generated/tts_<fecha>.wav` (excluido de git).
 

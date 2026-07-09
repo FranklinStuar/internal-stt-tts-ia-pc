@@ -6,16 +6,25 @@ Uso:
     echo "Texto largo..." | ./speak.py
     ./speak.py --voice ef_dora --speed 1.0 --lang es "Hola."
     ./speak.py --no-play "Solo genera el wav, no reproduce."
+    ./speak.py --serve   # servidor residente (modelo en RAM, socket unix)
+
+Con --serve queda escuchando en $XDG_RUNTIME_DIR/simple-stt-speak.sock; los
+clientes (este mismo script) lo detectan y lo usan solos → sin ~1s de carga.
+Si matan al cliente (interrupción del asistente) el servidor corta el audio.
 
 El wav completo queda en generated/tts_<fecha>.wav.
 """
 import argparse
+import json
+import os
 import re
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +34,7 @@ import soundfile as sf
 
 MODELS = Path.home() / ".local/share/simple-stt/models"
 GENERATED = Path(__file__).parent / "generated"
+SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "simple-stt-speak.sock"
 
 
 def make_engine():
@@ -45,32 +55,20 @@ def split_sentences(text: str) -> list[str]:
     return [p for p in parts if p]
 
 
-def main():
-    ap = argparse.ArgumentParser(description="TTS Kokoro local (streaming por frases)")
-    ap.add_argument("text", nargs="*", help="texto a decir (o por stdin)")
-    ap.add_argument("--voice", default="em_alex")
-    ap.add_argument("--speed", type=float, default=0.95)
-    ap.add_argument("--lang", default="es", help="es, en-us, en-gb, ...")
-    ap.add_argument("--no-play", action="store_true", help="solo generar wav")
-    args = ap.parse_args()
+def speak_stream(k, text, voice, speed, lang, play, aborted=None, holder=None):
+    """Genera por frases y reproduce cada una mientras genera la siguiente.
 
-    text = " ".join(args.text) if args.text else sys.stdin.read()
-    if not text.strip():
-        sys.exit("sin texto")
-
-    play = not args.no_play and shutil.which("ffplay")
-    t_start = time.time()
-    k = make_engine()
-    t_load = time.time() - t_start
-
-    GENERATED.mkdir(exist_ok=True)
+    aborted (threading.Event) corta entre frases; holder recibe el ffplay en
+    curso para que otro hilo pueda matarlo. Devuelve (chunks, sr, t_first, t_gen).
+    """
     chunks, sr = [], 24000
     proc, t_first = None, None
     tmpdir = Path(tempfile.mkdtemp(prefix="speak-"))
-
     t0 = time.time()
     for i, sentence in enumerate(split_sentences(text)):
-        audio, sr = k.create(sentence, voice=args.voice, speed=args.speed, lang=args.lang)
+        if aborted and aborted.is_set():
+            break
+        audio, sr = k.create(sentence, voice=voice, speed=speed, lang=lang)
         chunks.append(audio)
         if t_first is None:
             t_first = time.time() - t0
@@ -79,20 +77,133 @@ def main():
             sf.write(part, audio, sr)
             if proc:
                 proc.wait()  # no solapar frases
+            if aborted and aborted.is_set():
+                break
             proc = subprocess.Popen(
                 ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(part)]
             )
+            if holder is not None:
+                holder["proc"] = proc
     t_gen = time.time() - t0
-
-    full = np.concatenate(chunks)
-    out = GENERATED / f"tts_{datetime.now():%Y%m%d_%H%M%S}.wav"
-    sf.write(out, full, sr)
-
     if proc:
         proc.wait()
     shutil.rmtree(tmpdir, ignore_errors=True)
+    return chunks, sr, t_first, t_gen
 
-    dur = len(full) / sr
+
+def save_wav(chunks, sr):
+    GENERATED.mkdir(exist_ok=True)
+    out = GENERATED / f"tts_{datetime.now():%Y%m%d_%H%M%S}.wav"
+    sf.write(out, np.concatenate(chunks), sr)
+    return out
+
+
+def via_server(text, args) -> bool:
+    """Manda el texto al servidor residente si existe. Bloquea hasta que
+    termine de hablar; si nos matan (interrupción), el servidor lo nota
+    por el socket y corta el audio."""
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(str(SOCKET))
+    except OSError:
+        return False
+    msg = json.dumps(
+        {"text": text, "voice": args.voice, "speed": args.speed, "lang": args.lang}
+    )
+    s.sendall(msg.encode() + b"\0")
+    try:
+        while s.recv(4096):
+            pass
+    except OSError:
+        pass
+    return True
+
+
+def serve():
+    k = make_engine()
+    SOCKET.unlink(missing_ok=True)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(SOCKET))
+    srv.listen(4)
+    print(f"speak server listo en {SOCKET}", flush=True)
+    while True:
+        conn, _ = srv.accept()
+        try:
+            handle_conn(conn, k)
+        except Exception as e:  # ponytail: un cliente malo no tumba el server
+            print(f"speak server: {e}", file=sys.stderr)
+        finally:
+            conn.close()
+
+
+def handle_conn(conn, k):
+    buf = b""
+    while b"\0" not in buf:
+        b = conn.recv(65536)
+        if not b:
+            return
+        buf += b
+    req = json.loads(buf.split(b"\0", 1)[0])
+    text = req.get("text", "").strip()
+    if not text:
+        return
+    aborted = threading.Event()
+    holder = {}
+
+    def watch():  # el cliente muerto (interrupción) cierra el socket
+        try:
+            conn.recv(1)
+        except OSError:
+            pass
+        aborted.set()
+        p = holder.get("proc")
+        if p and p.poll() is None:
+            p.kill()
+
+    threading.Thread(target=watch, daemon=True).start()
+    chunks, sr, t_first, t_gen = speak_stream(
+        k, text,
+        req.get("voice", "em_alex"), req.get("speed", 0.95), req.get("lang", "es"),
+        play=True, aborted=aborted, holder=holder,
+    )
+    if chunks:
+        out = save_wav(chunks, sr)
+        estado = "interrumpido" if aborted.is_set() else "ok"
+        print(f"{out.name}: {estado} | 1ª frase {t_first:.1f}s | gen {t_gen:.1f}s", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TTS Kokoro local (streaming por frases)")
+    ap.add_argument("text", nargs="*", help="texto a decir (o por stdin)")
+    ap.add_argument("--voice", default="em_alex")
+    ap.add_argument("--speed", type=float, default=0.95)
+    ap.add_argument("--lang", default="es", help="es, en-us, en-gb, ...")
+    ap.add_argument("--no-play", action="store_true", help="solo generar wav")
+    ap.add_argument("--serve", action="store_true",
+                    help="servidor residente: modelo en RAM, socket unix")
+    args = ap.parse_args()
+
+    if args.serve:
+        serve()
+        return
+
+    text = " ".join(args.text) if args.text else sys.stdin.read()
+    if not text.strip():
+        sys.exit("sin texto")
+
+    play = not args.no_play and shutil.which("ffplay")
+    if play and via_server(text, args):
+        return  # habló el servidor residente (modo "IA lista")
+
+    t_start = time.time()
+    k = make_engine()
+    t_load = time.time() - t_start
+
+    chunks, sr, t_first, t_gen = speak_stream(
+        k, text, args.voice, args.speed, args.lang, play
+    )
+    out = save_wav(chunks, sr)
+    dur = sum(len(c) for c in chunks) / sr
     rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     print(f"{out.name}: {dur:.1f}s audio | carga {t_load:.1f}s | 1ª frase {t_first:.1f}s | "
           f"generación total {t_gen:.1f}s ({dur / t_gen:.1f}x RT) | RAM pico {rss_mb:.0f}MB")
