@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use std::sync::mpsc::Sender;
 
 use crate::app::{Cmd, TrayState};
@@ -7,6 +7,8 @@ use crate::icons;
 
 pub struct SttTray {
     state: TrayState,
+    /// Modo "IA lista" (modelos precargados) activo.
+    warm: bool,
     tx: Sender<Cmd>,
 }
 
@@ -81,6 +83,14 @@ impl ksni::Tray for SttTray {
             }
             .into(),
             StandardItem {
+                label: "🗨 Ventana de conversación".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Cmd::OpenChat);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "✋ Detener todo".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.tx.send(Cmd::StopAll);
@@ -102,6 +112,15 @@ impl ksni::Tray for SttTray {
             }
             .into(),
             MenuItem::Separator,
+            CheckmarkItem {
+                label: "⚡ IA siempre lista".into(),
+                checked: self.warm,
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Cmd::Warm(None));
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Salir".into(),
                 activate: Box::new(|t: &mut Self| {
@@ -120,12 +139,17 @@ impl TrayHandle {
     pub fn set_state(&self, s: TrayState) {
         let _ = self.0.update(move |t: &mut SttTray| t.state = s);
     }
+
+    pub fn set_warm(&self, w: bool) {
+        let _ = self.0.update(move |t: &mut SttTray| t.warm = w);
+    }
 }
 
 pub fn spawn(tx: Sender<Cmd>) -> Result<TrayHandle> {
     use ksni::blocking::TrayMethods;
     let handle = SttTray {
         state: TrayState::Idle,
+        warm: false,
         tx,
     }
     .spawn()

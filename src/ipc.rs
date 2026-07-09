@@ -88,6 +88,14 @@ fn handle_client(stream: UnixStream, tx: &Sender<Cmd>) {
     match line.trim() {
         "toggle" => ack_and_send(stream, tx, Cmd::Toggle),
         "assist" => ack_and_send(stream, tx, Cmd::Assist),
+        // pregunta escrita: mismo pipeline del asistente, sin micrófono
+        t if t.starts_with("ask ") => {
+            ack_and_send(stream, tx, Cmd::Ask(t[4..].trim().to_string()))
+        }
+        "chat" => ack_and_send(stream, tx, Cmd::OpenChat),
+        "warm" => ack_and_send(stream, tx, Cmd::Warm(None)),
+        "warm on" => ack_and_send(stream, tx, Cmd::Warm(Some(true))),
+        "warm off" => ack_and_send(stream, tx, Cmd::Warm(Some(false))),
         "stop" => ack_and_send(stream, tx, Cmd::StopAll),
         "cancel" => ack_and_send(stream, tx, Cmd::Cancel),
         "quit" => ack_and_send(stream, tx, Cmd::Quit),

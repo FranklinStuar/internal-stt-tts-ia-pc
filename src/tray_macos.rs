@@ -67,7 +67,8 @@ pub fn run_daemon() -> Result<()> {
     let set_tray: Box<dyn Fn(TrayState) + Send> = Box::new(move |s| {
         let _ = tray_proxy.send_event(UiEvent::Tray(s));
     });
-    let daemon = Daemon::new(cfg, tx.clone(), set_tray)?;
+    // ponytail: sin checkbox de warm en el menú de mac todavía
+    let daemon = Daemon::new(cfg, tx.clone(), set_tray, Box::new(|_| {}))?;
     std::thread::Builder::new()
         .name("daemon".into())
         .spawn(move || {

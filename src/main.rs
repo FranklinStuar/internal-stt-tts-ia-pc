@@ -22,6 +22,9 @@ Uso:
   simple-stt daemon    Arranca el daemon (tray + micrófono). Por defecto si no hay argumentos.
   simple-stt toggle    Inicia/detiene la grabación (asócialo a Ctrl+Alt+M).
   simple-stt assist    Pregunta al asistente de voz / interrumpe su respuesta (Ctrl+Alt+V).
+  simple-stt ask TXT   Pregunta ESCRITA al asistente (responde hablando; útil en reuniones).
+  simple-stt chat      Abre la ventana de conversación (escribir o hablar, con historial).
+  simple-stt warm [on|off]  Modo \"IA lista\": whisper + voz precargados en RAM (sin arg: conmuta).
   simple-stt cancel    Descarta la grabación en curso.
   simple-stt stop      Detiene todo: grabación, transcripción y respuesta hablada.
   simple-stt status    Estado del daemon.
@@ -38,6 +41,27 @@ fn main() -> Result<()> {
         None | Some("daemon") => app::run_daemon(),
         Some("toggle") => ipc::send_command("toggle"),
         Some("assist") => ipc::send_command("assist"),
+        Some("ask") => {
+            let text: Vec<String> = std::env::args().skip(2).collect();
+            let text = text.join(" ").replace('\n', " ");
+            if text.trim().is_empty() {
+                eprintln!("uso: simple-stt ask <pregunta>");
+                std::process::exit(2);
+            }
+            ipc::send_command(&format!("ask {text}"))
+        }
+        Some("chat") => ipc::send_command("chat"),
+        Some("warm") => {
+            let arg = std::env::args().nth(2).unwrap_or_default();
+            match arg.as_str() {
+                "" => ipc::send_command("warm"),
+                "on" | "off" => ipc::send_command(&format!("warm {arg}")),
+                other => {
+                    eprintln!("uso: simple-stt warm [on|off] (no '{other}')");
+                    std::process::exit(2);
+                }
+            }
+        }
         Some("cancel") => ipc::send_command("cancel"),
         Some("stop") => ipc::send_command("stop"),
         Some("status") => ipc::send_command("status"),

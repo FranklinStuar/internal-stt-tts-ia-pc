@@ -15,6 +15,12 @@ pub enum Cmd {
     Toggle,
     /// Asistente de voz: graba pregunta / termina grabación / interrumpe respuesta.
     Assist,
+    /// Pregunta escrita: mismo pipeline del asistente, sin micrófono ni whisper.
+    Ask(String),
+    /// Modo "IA lista": whisper + servidor TTS en RAM. None = conmutar.
+    Warm(Option<bool>),
+    /// Abre la ventana de conversación (chat.py; instancia única, GtkApplication).
+    OpenChat,
     /// Pipeline del asistente terminado (generación, éxito).
     AssistDone(u64, bool),
     /// Detiene todo: grabación, transcripción en curso (se descarta) y respuesta hablada.
@@ -58,8 +64,13 @@ pub struct Daemon {
     /// pgid del pipeline del asistente mientras habla (para interrumpirlo).
     speaking: Arc<std::sync::Mutex<Option<i32>>>,
     generation: u64,
+    /// Modo "IA lista": modelos precargados para respuesta inmediata.
+    warm: bool,
+    /// Servidor TTS residente (speak.py --serve) mientras warm está activo.
+    speak_server: Option<std::process::Child>,
     tx: Sender<Cmd>,
     set_tray: Box<dyn Fn(TrayState) + Send>,
+    set_warm: Box<dyn Fn(bool) + Send>,
     watchers: Vec<UnixStream>,
 }
 
@@ -68,6 +79,7 @@ impl Daemon {
         cfg: Config,
         tx: Sender<Cmd>,
         set_tray: Box<dyn Fn(TrayState) + Send>,
+        set_warm: Box<dyn Fn(bool) + Send>,
     ) -> Result<Self> {
         let recorder = Recorder::spawn()?;
         let injector = inject::Injector::spawn()?;
@@ -80,8 +92,11 @@ impl Daemon {
             assist: false,
             speaking: Arc::new(std::sync::Mutex::new(None)),
             generation: 0,
+            warm: false,
+            speak_server: None,
             tx,
             set_tray,
+            set_warm,
             watchers: Vec::new(),
         };
         if daemon.cfg.preload_model {
@@ -140,6 +155,53 @@ impl Daemon {
                             self.notify("Simple STT", "Aún transcribiendo, espera un momento…");
                         }
                     }
+                }
+            }
+            Cmd::Ask(text) => {
+                // Pregunta escrita (reuniones): interrumpe lo que esté hablando
+                // y va directo al cerebro, como si la hubiera dictado.
+                if let Some(pgid) = self.speaking.lock().unwrap().take() {
+                    // SAFETY: señala al grupo de procesos del pipeline.
+                    unsafe { libc_kill(-pgid, 15) };
+                }
+                match self.state {
+                    State::Idle => {
+                        self.generation += 1;
+                        (self.set_tray)(TrayState::Busy);
+                        self.notify_stage(
+                            "Simple STT 🧠",
+                            &format!("«{text}»\nPensando…"),
+                            120_000,
+                        );
+                        self.run_assist(&text);
+                    }
+                    _ => self.notify(
+                        "Simple STT",
+                        "Hay una grabación o transcripción en curso; termínala primero",
+                    ),
+                }
+            }
+            Cmd::Warm(want) => {
+                let want = want.unwrap_or(!self.warm);
+                if want == self.warm {
+                    // idempotente: solo reafirma el estado en el tray
+                    (self.set_warm)(self.warm);
+                } else if want {
+                    self.warm_on();
+                } else {
+                    self.warm_off();
+                }
+            }
+            Cmd::OpenChat => {
+                if self.cfg.chat_cmd.is_empty() {
+                    self.notify("Simple STT", "chat_cmd vacío en config.toml");
+                } else if let Err(e) = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&self.cfg.chat_cmd)
+                    .spawn()
+                {
+                    eprintln!("no pude lanzar chat_cmd: {e:#}");
+                    self.notify("Simple STT — error", &format!("Chat: {e}"));
                 }
             }
             Cmd::AssistDone(generation, ok) => {
@@ -269,11 +331,53 @@ impl Daemon {
                 let _ = writeln!(stream, "{s}");
             }
             Cmd::Quit => {
+                if let Some(mut c) = self.speak_server.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
                 ipc::cleanup_socket();
                 return false;
             }
         }
         true
+    }
+
+    /// Activa el modo "IA lista": whisper en RAM + servidor TTS residente.
+    fn warm_on(&mut self) {
+        if let Err(e) = self.load_engine() {
+            eprintln!("warm: no pude cargar el modelo: {e:#}");
+            self.notify("Simple STT — error", &format!("Modelo: {e:#}"));
+            return;
+        }
+        if self.speak_server.is_none() && !self.cfg.speak_server_cmd.is_empty() {
+            match std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&self.cfg.speak_server_cmd)
+                .spawn()
+            {
+                Ok(c) => self.speak_server = Some(c),
+                Err(e) => eprintln!("no pude lanzar speak_server_cmd: {e:#}"),
+            }
+        }
+        self.warm = true;
+        (self.set_warm)(true);
+        self.notify_stage("Simple STT ⚡", "IA lista: modelos cargados en RAM", 3000);
+    }
+
+    /// Libera la memoria del modo "IA lista"; todo vuelve a cargarse al usarse.
+    fn warm_off(&mut self) {
+        self.engine = None; // el hilo whisper en vuelo conserva su Arc
+        if let Some(mut c) = self.speak_server.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.warm = false;
+        (self.set_warm)(false);
+        self.notify_stage(
+            "Simple STT 💤",
+            "IA en reposo: memoria liberada (se cargará al usarla)",
+            3000,
+        );
     }
 
     fn start_recording(&mut self) {
@@ -480,9 +584,12 @@ pub fn run_daemon() -> Result<()> {
         cfg.hotkey_linux.clone(),
         cfg.hotkey_assist_linux.clone(),
     );
-    let tray = crate::tray_linux::spawn(tx.clone())?;
+    let tray = Arc::new(crate::tray_linux::spawn(tx.clone())?);
+    let tray2 = tray.clone();
     let set_tray: Box<dyn Fn(TrayState) + Send> =
         Box::new(move |s| tray.set_state(s));
+    let set_warm: Box<dyn Fn(bool) + Send> =
+        Box::new(move |w| tray2.set_warm(w));
     // Widget OSD de etapas (osd.py): vive lo que vive el daemon.
     let mut osd = (!cfg.osd_cmd.is_empty())
         .then(|| {
@@ -494,7 +601,7 @@ pub fn run_daemon() -> Result<()> {
                 .ok()
         })
         .flatten();
-    let daemon = Daemon::new(cfg, tx, set_tray)?;
+    let daemon = Daemon::new(cfg, tx, set_tray, set_warm)?;
     eprintln!("simple-stt listo. Usa `simple-stt toggle` (Ctrl+Alt+M) para dictar.");
     run_loop(daemon, rx);
     if let Some(c) = osd.as_mut() {

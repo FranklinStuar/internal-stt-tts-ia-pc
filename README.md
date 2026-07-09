@@ -25,6 +25,9 @@ El mismo binario es daemon y cliente:
 simple-stt daemon    # arranca tray + micrófono (autoarranque ya configurado)
 simple-stt toggle    # inicia/detiene dictado (esto es lo que lanza el atajo)
 simple-stt assist    # pregunta al asistente de voz / interrumpe su respuesta
+simple-stt ask "..." # pregunta ESCRITA al asistente (responde hablando; para reuniones)
+simple-stt chat      # ventana de conversación: escribe o habla y ve el hilo
+simple-stt warm      # conmuta "IA lista": whisper + voz precargados en RAM (warm on|off)
 simple-stt cancel    # descarta la grabación en curso
 simple-stt stop      # detiene todo: grabación, transcripción y respuesta
 simple-stt status    # idle | recording | transcribing
@@ -40,6 +43,16 @@ Sabe conversar con contexto, buscar en web, generar canciones e imágenes,
 reproducir lo ya creado ("reproduce la cumbia del café") y abrir carpetas o
 archivos ("muéstrame los screenshots"). El mismo atajo interrumpe la
 respuesta. Detalles: [docs/asistente.md](docs/asistente.md).
+
+- **Pregunta escrita**: `simple-stt ask "¿qué hora es en Tokio?"` — mismo
+  cerebro y respuesta hablada, sin micrófono (útil en reuniones).
+- **Ventana de conversación** (tray → "🗨 Ventana de conversación" o
+  `simple-stt chat`): el hilo reciente en burbujas, campo para escribir
+  (Enter envía), botón 🎙 para hablar y ✋ para detener.
+- **Modo "IA lista"** (`simple-stt warm` o el checkbox ⚡ del tray): deja
+  whisper y el TTS cargados en RAM (~800 MB extra) para que la respuesta
+  empiece ~1-2 s antes. Al desactivarlo se libera la memoria y todo vuelve a
+  cargarse bajo demanda, como siempre.
 
 ## Voz (TTS)
 
@@ -118,6 +131,12 @@ assist_cmd = '''/ruta/al/proyecto/assist.py'''
 
 # widget OSD de etapas (caja flotante abajo-centro); vacío = solo notificaciones
 osd_cmd = '''/ruta/al/proyecto/osd.py'''
+
+# servidor TTS residente del modo "IA lista" (simple-stt warm); vacío = solo whisper
+speak_server_cmd = '''/ruta/al/proyecto/speak.py --serve'''
+
+# ventana de conversación (escribir o hablar, con el hilo reciente)
+chat_cmd = '''/ruta/al/proyecto/chat.py'''
 
 # otro modelo (ruta y URL de descarga); debe ser formato ggml de whisper.cpp
 # model_path = "~/.local/share/simple-stt/models/ggml-base-q5_1.bin"
