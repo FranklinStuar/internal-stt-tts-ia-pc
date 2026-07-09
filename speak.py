@@ -16,6 +16,7 @@ El wav completo queda en generated/tts_<fecha>.wav.
 """
 import argparse
 import json
+import logging
 import os
 import re
 import resource
@@ -32,6 +33,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from log import get_logger
+
+log = get_logger("speak")
+
 MODELS = Path.home() / ".local/share/simple-stt/models"
 GENERATED = Path(__file__).parent / "generated"
 SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "simple-stt-speak.sock"
@@ -47,7 +52,17 @@ def make_engine():
         data_path=str(Path.home() / ".cache/kokoro-espeak-data"),
         lib_path=espeakng_loader.get_library_path(),
     )
-    return Kokoro(str(MODELS / "kokoro-v1.0.onnx"), str(MODELS / "voices-v1.0.bin"), espeak_config=esp)
+    onnx = MODELS / "kokoro-v1.0.onnx"
+    voices = MODELS / "voices-v1.0.bin"
+    if not onnx.is_file() or not voices.is_file():
+        log.error("modelos Kokoro faltantes · onnx=%s exists=%s · voices=%s exists=%s",
+                  onnx, onnx.is_file(), voices, voices.is_file())
+        raise FileNotFoundError(f"modelos Kokoro faltantes en {MODELS}")
+    try:
+        return Kokoro(str(onnx), str(voices), espeak_config=esp)
+    except Exception as e:
+        log.exception("Kokoro() falló al cargar · %s", e)
+        raise
 
 
 def split_sentences(text: str) -> list[str]:
@@ -65,23 +80,41 @@ def speak_stream(k, text, voice, speed, lang, play, aborted=None, holder=None):
     proc, t_first = None, None
     tmpdir = Path(tempfile.mkdtemp(prefix="speak-"))
     t0 = time.time()
-    for i, sentence in enumerate(split_sentences(text)):
+    sentences = split_sentences(text)
+    log.debug("speak_stream · %d frases · voice=%s lang=%s", len(sentences), voice, lang)
+    for i, sentence in enumerate(sentences):
         if aborted and aborted.is_set():
+            log.info("speak_stream abortado antes de frase %d", i)
             break
-        audio, sr = k.create(sentence, voice=voice, speed=speed, lang=lang)
+        try:
+            audio, sr = k.create(sentence, voice=voice, speed=speed, lang=lang)
+        except Exception as e:
+            log.exception("k.create falló · frase=%d texto=%r · %s", i, sentence[:80], e)
+            raise
         chunks.append(audio)
         if t_first is None:
             t_first = time.time() - t0
         if play:
             part = tmpdir / f"{i}.wav"
-            sf.write(part, audio, sr)
+            try:
+                sf.write(part, audio, sr)
+            except Exception as e:
+                log.exception("sf.write falló · frase=%d · %s", i, e)
+                continue
             if proc:
                 proc.wait()  # no solapar frases
             if aborted and aborted.is_set():
                 break
-            proc = subprocess.Popen(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(part)]
-            )
+            try:
+                proc = subprocess.Popen(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(part)]
+                )
+            except FileNotFoundError:
+                log.error("ffplay no encontrado · instálalo o pasá --no-play")
+                proc = None
+            except Exception as e:
+                log.exception("ffplay Popen falló · %s", e)
+                proc = None
             if holder is not None:
                 holder["proc"] = proc
     t_gen = time.time() - t0
@@ -94,7 +127,15 @@ def speak_stream(k, text, voice, speed, lang, play, aborted=None, holder=None):
 def save_wav(chunks, sr):
     GENERATED.mkdir(exist_ok=True)
     out = GENERATED / f"tts_{datetime.now():%Y%m%d_%H%M%S}.wav"
-    sf.write(out, np.concatenate(chunks), sr)
+    if not chunks:
+        log.error("save_wav con 0 chunks · no se genera wav")
+        raise ValueError("save_wav: no hay chunks de audio")
+    try:
+        sf.write(out, np.concatenate(chunks), sr)
+    except Exception as e:
+        log.exception("save_wav falló al escribir %s · %s", out, e)
+        raise
+    log.info("wav guardado · %s (%d bytes, sr=%d)", out, out.stat().st_size, sr)
     return out
 
 
@@ -120,18 +161,27 @@ def via_server(text, args) -> bool:
 
 
 def serve():
-    k = make_engine()
-    SOCKET.unlink(missing_ok=True)
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(str(SOCKET))
-    srv.listen(4)
+    try:
+        k = make_engine()
+    except Exception as e:
+        log.exception("serve() no pudo cargar Kokoro · %s", e)
+        sys.exit(1)
+    try:
+        SOCKET.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(SOCKET))
+        srv.listen(4)
+    except OSError as e:
+        log.exception("serve() no pudo abrir socket %s · %s", SOCKET, e)
+        sys.exit(1)
     print(f"speak server listo en {SOCKET}", flush=True)
+    log.info("speak server arriba · socket=%s", SOCKET)
     while True:
         conn, _ = srv.accept()
         try:
             handle_conn(conn, k)
         except Exception as e:  # ponytail: un cliente malo no tumba el server
-            print(f"speak server: {e}", file=sys.stderr)
+            log.exception("speak server: cliente malo: %s", e)
         finally:
             conn.close()
 
@@ -190,13 +240,20 @@ def main():
     text = " ".join(args.text) if args.text else sys.stdin.read()
     if not text.strip():
         sys.exit("sin texto")
+    log.info("tts arranca · texto=%d chars · voice=%s · lang=%s",
+             len(text), args.voice, args.lang)
 
     play = not args.no_play and shutil.which("ffplay")
     if play and via_server(text, args):
+        log.info("tts vía servidor residente")
         return  # habló el servidor residente (modo "IA lista")
 
     t_start = time.time()
-    k = make_engine()
+    try:
+        k = make_engine()
+    except Exception as e:
+        log.exception("main() make_engine crasheó · %s", e)
+        sys.exit(1)
     t_load = time.time() - t_start
 
     chunks, sr, t_first, t_gen = speak_stream(

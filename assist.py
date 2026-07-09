@@ -20,6 +20,10 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from log import get_logger
+
+log = get_logger("assist")
+
 HERE = Path(__file__).parent
 GENERATED = HERE / "generated"
 # ponytail: catálogo JSONL; SQLite cuando no quepa en el prompt del router
@@ -33,6 +37,11 @@ SPEAK = str(HERE / "speak.py")
 # rápido sin thinking para conversar; el profundo solo refina prompts creativos
 FAST_MODEL = "MiniMax-M2.7-highspeed"
 DEEP_MODEL = "MiniMax-M3"
+
+# detectar "1920x1080" / "1920×1080" en el prompt → se pasa a mmx como --width/--height
+_DIM_RE = re.compile(r"(\d{3,4})\s*[xX×]\s*(\d{3,4})")
+# detectar "1920px" / "1920 pixeles" / "1920 píxeles" → solo ancho, mmx decide alto
+_WIDTH_RE = re.compile(r"(\d{3,4})\s*(?:px|p[ií]xeles|pixeles)", re.I)
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
 {"action":"chat|search|music|image|play|open|ask","prompt":"...","file":"...","reply":"..."}
@@ -79,11 +88,25 @@ def speak(text):
 
 
 def mmx(*args, timeout=300):
-    r = subprocess.run(
-        [MMX, *args, "--quiet"], capture_output=True, text=True, timeout=timeout
-    )
+    """Envuelve el CLI mmx. Devuelve stdout (vacío en error). Nunca tira excepción;
+    todo fallo queda en logs/assist.log + stderr."""
+    log.debug("mmx argv=%s timeout=%ss", list(args), timeout)
+    try:
+        r = subprocess.run(
+            [MMX, *args, "--quiet"], capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError as e:
+        log.error("mmx binary no encontrado en %s: %s", MMX, e)
+        return ""
+    except subprocess.TimeoutExpired:
+        log.error("mmx TIMEOUT tras %ss · argv[0:3]=%s", timeout, list(args)[:3])
+        return ""
+    except Exception as e:
+        log.exception("mmx crasheó inesperado · argv[0:3]=%s · %s", list(args)[:3], e)
+        return ""
     if r.returncode != 0:
-        print(r.stderr.strip(), file=sys.stderr)
+        log.warning("mmx exit=%d · argv[0:3]=%s · stderr=%s",
+                    r.returncode, list(args)[:3], r.stderr.strip()[:500])
     return r.stdout.strip()
 
 
@@ -97,17 +120,62 @@ def refine_in_background(kind, prompt):
     box = {}
 
     def work():
-        box["p"] = chat(
-            f"Eres experto en prompts de generación de {kind}. Reescribe la petición "
-            "como un prompt rico y concreto en inglés (género/estilo, ánimo, "
-            "instrumentación o composición, detalles). Devuelve SOLO el prompt.",
-            prompt,
-            model=DEEP_MODEL,
-        )
+        try:
+            box["p"] = chat(
+                f"Eres experto en prompts de generación de {kind}. Reescribe la petición "
+                "como un prompt rico y concreto en inglés (género/estilo, ánimo, "
+                "instrumentación o composición, detalles). Devuelve SOLO el prompt.",
+                prompt,
+                model=DEEP_MODEL,
+            )
+        except Exception as e:
+            log.exception("refine_in_background(%s) crasheó: %s", kind, e)
 
     t = threading.Thread(target=work)
     t.start()
     return lambda: (t.join(timeout=90), box.get("p"))[1]
+
+
+# mmx rechaza prompts >1500 chars → cortamos con margen antes de llamar
+PROMPT_MAX_CHARS = 1450
+
+
+def safe_prompt(*prompts):
+    """Devuelve el primer prompt no vacío truncado a PROMPT_MAX_CHARS y loguea si recorta."""
+    for p in prompts:
+        if p and p.strip():
+            if len(p) > PROMPT_MAX_CHARS:
+                trunc = p[:PROMPT_MAX_CHARS].rstrip()
+                log.warning(
+                    "prompt truncado · %d → %d chars · primeros 80=%r",
+                    len(p), len(trunc), trunc[:80]
+                )
+                return trunc
+            return p
+    return ""
+
+
+def detect_image_size(*prompts):
+    """Si algún prompt pide tamaño concreto, devuelve (w, h|none, args). Si no, None.
+
+    mmx ignora el "1920px" textual en el prompt y siempre devuelve 1024x1024;
+    hay que pasárselo como --width/--height explícitos.
+    """
+    for p in prompts:
+        if not p:
+            continue
+        m = _DIM_RE.search(p)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            # mmx requiere múltiplos de 8, rango [512, 2048]
+            if w % 8 == 0 and h % 8 == 0 and 256 <= w <= 2048 and 256 <= h <= 2048:
+                return w, h, ["--width", str(w), "--height", str(h)]
+        m = _WIDTH_RE.search(p)
+        if m:
+            w = int(m.group(1))
+            if w % 8 == 0 and 512 <= w <= 2048:
+                return w, None, ["--width", str(w)]
+    return None
 
 
 def load_history():
@@ -195,12 +263,18 @@ def main():
     if not question:
         sys.exit("sin pregunta")
     GENERATED.mkdir(exist_ok=True)
+    log.info("asistente arranca · pregunta=%r", question[:200])
 
     history = load_history()
     hist_text = "\n".join(f'{t["role"]}: {t["content"]}' for t in history) or "(nueva)"
+    try:
+        folders = known_folders()
+    except Exception as e:
+        log.exception("known_folders crasheó: %s", e)
+        folders = ""
     system = (ROUTER
               .replace("{date}", datetime.now().strftime("%Y-%m-%d"))
-              .replace("{folders}", known_folders())
+              .replace("{folders}", folders)
               .replace("{catalog}", catalog_lines())
               .replace("{history}", hist_text))
     # el turno del usuario se guarda ya: sobrevive aunque interrumpan lo demás
@@ -209,17 +283,21 @@ def main():
     m = re.search(r"\{.*\}", raw, re.S)
     try:
         r = json.loads(m.group(0)) if m else {}
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
+        log.error("router JSON inválido · raw=%r · %s", raw[:300], e)
         r = {}
     action = r.get("action", "chat")
     prompt = r.get("prompt") or question
     reply = r.get("reply") or raw
     file = r.get("file", "")
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+    log.info("router → action=%s prompt=%r", action, prompt[:200])
 
     if action == "search":
         notify("Simple STT 🔎", f"Buscando: {prompt}")
         results = mmx("search", "query", "--q", prompt, "--output", "json")[:2500]
+        if not results:
+            log.error("search sin resultados · prompt=%r", prompt)
         answer = chat(
             "Asistente de voz. Responde en español usando estos resultados de búsqueda: "
             "máximo cuatro frases habladas, sin markdown, sin listas, sin URLs. "
@@ -237,53 +315,106 @@ def main():
         speak(reply)                                          # …mientras hablamos
         out = GENERATED / f"cancion_{stamp}.mp3"
         notify("Simple STT 🎵", "Generando música… (~2 min)")
-        mmx("music", "generate", "--prompt", get_refined() or prompt,
+        refined = get_refined() or prompt
+        final_prompt = safe_prompt(refined, prompt)
+        log.info("music · prompt_final=%d chars · out=%s", len(final_prompt), out)
+        mmx("music", "generate", "--prompt", final_prompt,
             "--lyrics-optimizer", "--out", str(out), timeout=600)
         if out.exists():
-            log_entry(action=action, question=question, prompt=prompt, file=str(out))
-            remember(history, "asistente", f"Generé la canción ({prompt}) en {out.name}")
-            speak("Lista la canción. La reproduzco.")
-            subprocess.run(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(out)],
-                check=False,
-            )
+            size = out.stat().st_size
+            if size == 0:
+                log.error("music archivo VACÍO · out=%s", out)
+                speak("Falló la generación de la canción.")
+            else:
+                log.info("music OK · %s (%d bytes)", out, size)
+                log_entry(action=action, question=question, prompt=prompt, file=str(out))
+                remember(history, "asistente", f"Generé la canción ({prompt}) en {out.name}")
+                speak("Lista la canción. La reproduzco.")
+                subprocess.run(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(out)],
+                    check=False,
+                )
         else:
+            log.error("music NO generada · prompt_refinado=%r · esperado=%s",
+                      refined[:300], out)
             speak("Falló la generación de la canción.")
     elif action == "image":
         remember(history, "asistente", reply)  # visible en la ventana ya
         get_refined = refine_in_background("imágenes", prompt)  # M3 piensa…
         speak(reply)                                            # …mientras hablamos
+        refined = get_refined() or prompt
+        final_prompt = safe_prompt(refined, prompt)
         out = GENERATED / f"imagen_{stamp}.jpg"
-        notify("Simple STT 🖼️", "Generando imagen…")
-        mmx("image", "generate", "--prompt", get_refined() or prompt,
-            "--out", str(out))
-        if out.exists():
-            log_entry(action=action, question=question, prompt=prompt, file=str(out))
-            remember(history, "asistente", f"Generé la imagen ({prompt}) en {out.name}")
-            speak("Lista la imagen. Te la muestro.")
-            subprocess.run(["xdg-open", str(out)], check=False)
+
+        # si el usuario pidió tamaño concreto (1920px, 1920x1080) lo pasamos a mmx;
+        # si no, mmx decide y casi siempre devuelve 1024x1024
+        size = detect_image_size(refined, prompt)
+        size_args = size[2] if size else []
+        if size:
+            log.info("image tamaño detectado: %sx%s · args=%s",
+                     size[0], size[1] or "auto", size_args)
+            notify(f"Simple STT 🖼️ {size[0]}px", "Generando imagen…")
         else:
+            notify("Simple STT 🖼️", "Generando imagen…")
+
+        log.info("image · prompt_final=%d chars · out=%s", len(final_prompt), out)
+        mmx("image", "generate", "--prompt", final_prompt,
+            "--out", str(out), *size_args)
+        if out.exists():
+            with open(out, "rb") as f:
+                head = f.read(3)
+            size_bytes = out.stat().st_size
+            if head != b"\xff\xd8\xff":
+                log.error("image archivo NO es JPEG · out=%s head=%r size=%d",
+                          out, head, size_bytes)
+                speak("Falló la generación de la imagen.")
+                remember(history, "asistente", f"Falló la imagen: archivo inválido ({out.name})")
+            elif size_bytes < 1024:
+                log.warning("image archivo MUY pequeño · out=%s size=%d",
+                            out, size_bytes)
+                speak("La imagen salió rara. Te la muestro igual.")
+                log_entry(action=action, question=question, prompt=prompt, file=str(out))
+                remember(history, "asistente", f"Generé la imagen ({prompt}) en {out.name}")
+                subprocess.run(["xdg-open", str(out)], check=False)
+            else:
+                log.info("image OK · %s (%d bytes)", out, size_bytes)
+                log_entry(action=action, question=question, prompt=prompt, file=str(out))
+                remember(history, "asistente", f"Generé la imagen ({prompt}) en {out.name}")
+                speak("Lista la imagen. Te la muestro.")
+                subprocess.run(["xdg-open", str(out)], check=False)
+        else:
+            log.error("image NO generada · prompt_refinado=%r · esperado=%s",
+                      refined[:300], out)
             speak("Falló la generación de la imagen.")
+            remember(history, "asistente", f"Falló la imagen ({prompt}): no se creó el archivo")
     elif action == "play":
         f = Path(file)
         if f.is_file():
             speak(reply)
-            subprocess.run(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(f)],
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(f)],
+                    check=False,
+                )
+            except Exception as e:
+                log.exception("play ffplay crasheó: %s", e)
             log_entry(action=action, question=question, file=str(f))
             remember(history, "asistente", f"Reproduje {f.name}")
         else:
+            log.warning("play no encontrado · file=%s", file)
             speak("No encuentro ese audio en el catálogo.")
     elif action == "open":
         f = Path(file)
         if f.exists():
             speak(reply)
-            subprocess.run(["xdg-open", str(f)], check=False)
+            try:
+                subprocess.run(["xdg-open", str(f)], check=False)
+            except Exception as e:
+                log.exception("open xdg-open crasheó: %s", e)
             log_entry(action=action, question=question, file=str(f))
             remember(history, "asistente", f"Abrí {f}")
         else:
+            log.warning("open no encontrado · file=%s", file)
             speak("No encuentro esa ruta.")
     elif action == "ask":
         remember(history, "asistente", reply)

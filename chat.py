@@ -24,6 +24,10 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
+from log import get_logger
+
+log = get_logger("chat")
+
 HERE = Path(__file__).parent
 HISTORY = HERE / "generated" / "history.json"
 CONVS = HERE / "generated" / "conversations"
@@ -99,7 +103,12 @@ class ChatWin(Gtk.ApplicationWindow):
         self.entry.grab_focus()
 
     def cmd(self, *args):
-        subprocess.Popen([BIN, *args])
+        try:
+            subprocess.Popen([BIN, *args])
+        except FileNotFoundError:
+            log.error("BIN no encontrado · %s", BIN)
+        except Exception as e:
+            log.exception("cmd(%s) Popen crasheó: %s", args, e)
 
     def send(self, _entry):
         text = self.entry.get_text().strip()
@@ -118,9 +127,14 @@ class ChatWin(Gtk.ApplicationWindow):
         """Vuelve a leer un mensaje con speak.py (usa el servidor warm si está).
         Grupo de procesos propio para poder cortarlo con ✋."""
         self.stop_say()
-        self.say = subprocess.Popen(
-            [str(HERE / "speak.py"), text], start_new_session=True
-        )
+        try:
+            self.say = subprocess.Popen(
+                [str(HERE / "speak.py"), text], start_new_session=True
+            )
+        except FileNotFoundError as e:
+            log.error("speak.py no encontrado · %s", e)
+        except Exception as e:
+            log.exception("say_msg Popen crasheó: %s", e)
 
     def stop_say(self):
         p = getattr(self, "say", None)
