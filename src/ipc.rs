@@ -96,7 +96,11 @@ fn handle_client(stream: UnixStream, tx: &Sender<Cmd>) {
             let _ = tx.send(Cmd::Status(stream));
         }
         "selftest" => {
-            let _ = tx.send(Cmd::SelfTest(stream));
+            let _ = tx.send(Cmd::SelfTest(stream, " ".into()));
+        }
+        // depuración: inyecta el texto dado donde esté el foco
+        t if t.starts_with("type ") => {
+            let _ = tx.send(Cmd::SelfTest(stream, t[5..].to_string()));
         }
         // conexión persistente: el daemon escribirá cada transcripción
         "watch" => {

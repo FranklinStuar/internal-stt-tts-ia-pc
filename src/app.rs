@@ -28,8 +28,8 @@ pub enum Cmd {
     Done(u64, Result<String>),
     /// Inyección de texto terminada (método usado o error).
     Injected(Result<&'static str>),
-    /// Diagnóstico: inyecta un espacio y responde con el método usado.
-    SelfTest(UnixStream),
+    /// Diagnóstico: inyecta el texto dado y responde con el método usado.
+    SelfTest(UnixStream, String),
     /// Suscriptor que recibe cada transcripción como línea (ventana de pruebas).
     Watch(UnixStream),
 }
@@ -243,10 +243,10 @@ impl Daemon {
                     );
                 }
             },
-            Cmd::SelfTest(stream) => {
+            Cmd::SelfTest(stream, text) => {
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 self.injector
-                    .type_text(" ".to_string(), self.cfg.injection.clone(), reply_tx);
+                    .type_text(text, self.cfg.injection.clone(), reply_tx);
                 std::thread::spawn(move || {
                     let msg = match reply_rx.recv_timeout(Duration::from_secs(30)) {
                         Ok(Ok(method)) => format!("ok: método '{method}'"),

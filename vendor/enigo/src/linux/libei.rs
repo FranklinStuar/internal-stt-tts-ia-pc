@@ -543,37 +543,67 @@ impl Keyboard for Con {
         // self.keyboards estaba vacío. Drenamos eventos hasta tener keymap y,
         // si no llega, devolvemos error en vez de un éxito falso.
         self.ensure_keymap()?;
-        if let Some((device, device_data)) = self
+        if let Some((device, _device_data)) = self
             .devices
             .iter_mut()
             .find(|(_, device_data)| device_data.interface::<ei::Keyboard>().is_some())
         {
             if let Some((keyboard, keymap)) = self.keyboards.iter().next() {
-                let keycode = key_to_keycode(keymap, key)?;
-
                 if !keyboard.is_alive() {
                     return Err(InputError::Simulate("ei::Keyboard is no longer alive"));
                 }
 
-                if direction == Direction::Press || direction == Direction::Click {
-                    keyboard.key(keycode - 8, ei::keyboard::KeyState::Press);
+                // PARCHE simple-stt: mayúsculas y tildes. El original buscaba
+                // el keysym solo en niveles 0-1 sin pulsar Shift (mayúsculas
+                // salían minúsculas) y no conocía teclas muertas (la primera
+                // «á/é/í/ó/ú» abortaba el tecleo con "Key is not mapped").
+                // plan_key devuelve [(keycode, nivel)]: una tecla directa, o
+                // muerta + base; el nivel dice qué modificadores pulsar.
+                let steps = plan_key(keymap, key)?;
+                let shift = keycode_for_sym(keymap, XK_SHIFT_L).map(|(kc, _)| kc);
+                let altgr = keycode_for_sym(keymap, XK_ISO_LEVEL3_SHIFT).map(|(kc, _)| kc);
 
-                    // It is a client bug to send more than one key request for the same key within
-                    // the same ei_device.frame and the EIS implementation may ignore either or all
-                    // key state changes and/or disconnect the client
-                    // (source https://libinput.pages.freedesktop.org/libei/interfaces/ei_keyboard/index.html#ei_keyboardkey).
-                    // That's why we need to call frame for the press and the release
-                    let elapsed = self.time_created.elapsed().as_secs(); // Is seconds fine?
-                    device.frame(self.sequence, elapsed);
-                    self.sequence = self.sequence.wrapping_add(1);
-                }
-                if direction == Direction::Release || direction == Direction::Click {
-                    keyboard.key(keycode - 8, ei::keyboard::KeyState::Released);
+                // Cada cambio de estado va en su propio frame (exigencia de
+                // libei: un solo key request por tecla y frame).
+                let elapsed = self.time_created.elapsed().as_secs();
+                let mut seq = self.sequence;
+                let mut tap = |kc: u32, state: ei::keyboard::KeyState| {
+                    keyboard.key(kc - 8, state);
+                    device.frame(seq, elapsed);
+                    seq = seq.wrapping_add(1);
+                };
 
-                    let elapsed = self.time_created.elapsed().as_secs(); // Is seconds fine?
-                    device.frame(self.sequence, elapsed);
-                    self.sequence = self.sequence.wrapping_add(1);
+                if steps.len() == 1 && steps[0].1 == 0 {
+                    // tecla directa sin modificadores: respeta Press/Release
+                    let kc = steps[0].0;
+                    if direction == Direction::Press || direction == Direction::Click {
+                        tap(kc, ei::keyboard::KeyState::Press);
+                    }
+                    if direction == Direction::Release || direction == Direction::Click {
+                        tap(kc, ei::keyboard::KeyState::Released);
+                    }
+                } else {
+                    // con modificadores o composición solo tiene sentido Click
+                    // (es el camino de text()): mods → tecla → soltar mods
+                    for &(kc, level) in &steps {
+                        let mut mods = Vec::new();
+                        if level == 1 || level == 3 {
+                            mods.extend(shift);
+                        }
+                        if level == 2 || level == 3 {
+                            mods.extend(altgr);
+                        }
+                        for &m in &mods {
+                            tap(m, ei::keyboard::KeyState::Press);
+                        }
+                        tap(kc, ei::keyboard::KeyState::Press);
+                        tap(kc, ei::keyboard::KeyState::Released);
+                        for &m in mods.iter().rev() {
+                            tap(m, ei::keyboard::KeyState::Released);
+                        }
+                    }
                 }
+                self.sequence = seq;
 
                 self.update("enigo").map_err(|_| {
                     InputError::Simulate("unable to update the libei connection to scroll")
@@ -818,20 +848,74 @@ impl Drop for Con {
     }
 }
 
-fn key_to_keycode(keymap: &xkb::Keymap, key: Key) -> InputResult<Keycode> {
-    let all_keycodes = keymap.min_keycode().raw()..keymap.max_keycode().raw();
+// PARCHE simple-stt: búsqueda de keysym en los 4 niveles (base, Shift,
+// AltGr, Shift+AltGr) y composición con teclas muertas para acentos.
 
-    let keysym = xkb::Keysym::from(key);
-    let mut keycode = None;
-    'outer: for i in all_keycodes.clone() {
-        for j in 0..=1 {
-            let syms = keymap.key_get_syms_by_level(xkb::Keycode::new(i), 0, j);
-            if syms.contains(&keysym) {
-                keycode = Some(i);
-                break 'outer;
+const XK_SHIFT_L: u32 = 0xffe1;
+const XK_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+const XK_DEAD_GRAVE: u32 = 0xfe50;
+const XK_DEAD_ACUTE: u32 = 0xfe51;
+const XK_DEAD_TILDE: u32 = 0xfe53;
+const XK_DEAD_DIAERESIS: u32 = 0xfe57;
+
+/// Busca en qué (keycode, nivel) del keymap vive un keysym.
+fn keycode_for_sym(keymap: &xkb::Keymap, raw: u32) -> Option<(u32, u32)> {
+    for kc in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+        for level in 0..4 {
+            let syms = keymap.key_get_syms_by_level(xkb::Keycode::new(kc), 0, level);
+            if syms.iter().any(|s| s.raw() == raw) {
+                return Some((kc, level));
             }
         }
     }
-    // Panics if the keysym was not mapped
-    keycode.ok_or(crate::InputError::InvalidInput("Key is not mapped"))
+    None
+}
+
+/// Letras acentuadas que en layouts con teclas muertas (latam, es) no tienen
+/// keysym directo: (tecla muerta, letra base).
+fn dead_compose(c: char) -> Option<(u32, char)> {
+    Some(match c {
+        'á' => (XK_DEAD_ACUTE, 'a'),
+        'é' => (XK_DEAD_ACUTE, 'e'),
+        'í' => (XK_DEAD_ACUTE, 'i'),
+        'ó' => (XK_DEAD_ACUTE, 'o'),
+        'ú' => (XK_DEAD_ACUTE, 'u'),
+        'Á' => (XK_DEAD_ACUTE, 'A'),
+        'É' => (XK_DEAD_ACUTE, 'E'),
+        'Í' => (XK_DEAD_ACUTE, 'I'),
+        'Ó' => (XK_DEAD_ACUTE, 'O'),
+        'Ú' => (XK_DEAD_ACUTE, 'U'),
+        'ü' => (XK_DEAD_DIAERESIS, 'u'),
+        'Ü' => (XK_DEAD_DIAERESIS, 'U'),
+        'à' => (XK_DEAD_GRAVE, 'a'),
+        'è' => (XK_DEAD_GRAVE, 'e'),
+        'ì' => (XK_DEAD_GRAVE, 'i'),
+        'ò' => (XK_DEAD_GRAVE, 'o'),
+        'ù' => (XK_DEAD_GRAVE, 'u'),
+        'ñ' => (XK_DEAD_TILDE, 'n'),
+        'Ñ' => (XK_DEAD_TILDE, 'N'),
+        _ => return None,
+    })
+}
+
+/// Plan de pulsaciones para producir `key`: normalmente una sola tecla
+/// (keycode, nivel); para letras acentuadas sin keysym propio, tecla muerta
+/// seguida de la base.
+fn plan_key(keymap: &xkb::Keymap, key: Key) -> InputResult<Vec<(u32, u32)>> {
+    let sym = xkb::Keysym::from(key);
+    if let Some(hit) = keycode_for_sym(keymap, sym.raw()) {
+        return Ok(vec![hit]);
+    }
+    if let Key::Unicode(c) = key {
+        if let Some((dead, base)) = dead_compose(c) {
+            let base_sym = xkb::Keysym::from(Key::Unicode(base));
+            if let (Some(d), Some(b)) = (
+                keycode_for_sym(keymap, dead),
+                keycode_for_sym(keymap, base_sym.raw()),
+            ) {
+                return Ok(vec![d, b]);
+            }
+        }
+    }
+    Err(crate::InputError::InvalidInput("Key is not mapped"))
 }

@@ -29,6 +29,7 @@ Uso:
   simple-stt test      Abre la ventana de pruebas (dicta y ve el texto en vivo).
   simple-stt stt F.wav Transcribe un WAV (PCM 16-bit) y lo imprime — para depurar.
   simple-stt selftest  Prueba la inyección de texto (escribe un espacio) y dice el método.
+  simple-stt type TXT  Inyecta TXT donde esté el foco — para depurar la inyección.
 ";
 
 fn main() -> Result<()> {
@@ -42,6 +43,10 @@ fn main() -> Result<()> {
         Some("status") => ipc::send_command("status"),
         Some("quit") => ipc::send_command("quit"),
         Some("selftest") => ipc::send_command("selftest"),
+        Some("type") => {
+            let text: Vec<String> = std::env::args().skip(2).collect();
+            ipc::send_command(&format!("type {}", text.join(" ")))
+        }
         Some("test") => testwin::run(),
         Some("stt") => {
             let file = std::env::args().nth(2).unwrap_or_default();

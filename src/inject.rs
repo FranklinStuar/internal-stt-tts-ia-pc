@@ -82,7 +82,13 @@ fn try_methods(
             other => Err(anyhow!("método desconocido '{other}'")),
         };
         match attempt {
-            Ok(name) => return Ok(name),
+            Ok(name) => {
+                if !errors.is_empty() {
+                    // los métodos previos fallaron: dejar rastro en el journal
+                    eprintln!("inyección degradada a '{name}': {}", errors.join(" | "));
+                }
+                return Ok(name);
+            }
             Err(e) => errors.push(format!("{m}: {e:#}")),
         }
     }
@@ -148,12 +154,32 @@ fn via_cmd_stdin(bin: &str, args: &[&str], text: &str) -> Result<()> {
 }
 
 /// Último recurso: deja el texto en el portapapeles.
+///
+/// OJO: no usar via_cmd_stdin aquí — wl-copy se bifurca para servir el
+/// portapapeles y el hijo hereda el pipe de stderr; wait_with_output() espera
+/// el EOF de ese pipe y se queda colgado hasta que algo reemplace el
+/// portapapeles. stderr a null + wait() simple.
 pub fn via_clipboard(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let bin_args: (&str, &[&str]) = ("pbcopy", &[]);
+    let bin = "pbcopy";
     #[cfg(target_os = "linux")]
-    let bin_args: (&str, &[&str]) = ("wl-copy", &[]);
-    via_cmd_stdin(bin_args.0, bin_args.1, text)
+    let bin = "wl-copy";
+    which(bin)?;
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("sin stdin")?
+        .write_all(text.as_bytes())?;
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!("{bin} falló (status {status})");
+    }
+    Ok(())
 }
 
 fn which(bin: &str) -> Result<()> {
