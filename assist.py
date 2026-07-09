@@ -25,7 +25,9 @@ GENERATED = HERE / "generated"
 # ponytail: catálogo JSONL; SQLite cuando no quepa en el prompt del router
 CATALOG = GENERATED / "catalog.jsonl"
 HISTORY = GENERATED / "history.json"
-HISTORY_TTL = 600  # s sin hablar → conversación nueva
+# conversaciones caducadas, retomables desde la ventana (chat.py)
+CONVERSATIONS = GENERATED / "conversations"
+HISTORY_TTL = 300  # 5 min sin hablar → conversación nueva (la vieja, al historial)
 MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
 SPEAK = str(HERE / "speak.py")
 # rápido sin thinking para conversar; el profundo solo refina prompts creativos
@@ -114,7 +116,29 @@ def load_history():
     except (FileNotFoundError, json.JSONDecodeError):
         return []
     cutoff = datetime.now().timestamp() - HISTORY_TTL
-    return [t for t in h if t.get("ts", 0) > cutoff][-12:]
+    live = [t for t in h if t.get("ts", 0) > cutoff]
+    if h and not live:
+        archive_conversation(h)  # caducó entera → al historial retomable
+    return live[-12:]
+
+
+def archive_conversation(turns):
+    """Guarda la conversación en conversations/. El nombre sale del ts del
+    último turno → archivar la misma conversación dos veces no duplica."""
+    CONVERSATIONS.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.fromtimestamp(turns[-1].get("ts", 0)).strftime("%Y%m%d_%H%M%S")
+    (CONVERSATIONS / f"{stamp}.json").write_text(
+        json.dumps(turns, ensure_ascii=False)
+    )
+    # si la conversación viva tenía alias (chat.py), el alias la sigue al archivo
+    names_file = GENERATED / "conv-names.json"
+    try:
+        names = json.loads(names_file.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        names = {}
+    if names.get("active"):
+        names[stamp] = names.pop("active")
+        names_file.write_text(json.dumps(names, ensure_ascii=False))
 
 
 def remember(history, role, content):
@@ -202,10 +226,13 @@ def main():
             "Empieza con 'Según la web,'.",
             f"{question}\n\nResultados: {results}",
         )
-        speak(answer or "La búsqueda no devolvió nada.")
+        # primero al historial: la ventana de conversación lo muestra antes
+        # de que empiece el audio (da tiempo a detener si no interesa)
         remember(history, "asistente", answer or "búsqueda sin resultados")
         log_entry(action=action, question=question, prompt=prompt, reply=answer)
+        speak(answer or "La búsqueda no devolvió nada.")
     elif action == "music":
+        remember(history, "asistente", reply)  # visible en la ventana ya
         get_refined = refine_in_background("música", prompt)  # M3 piensa…
         speak(reply)                                          # …mientras hablamos
         out = GENERATED / f"cancion_{stamp}.mp3"
@@ -223,6 +250,7 @@ def main():
         else:
             speak("Falló la generación de la canción.")
     elif action == "image":
+        remember(history, "asistente", reply)  # visible en la ventana ya
         get_refined = refine_in_background("imágenes", prompt)  # M3 piensa…
         speak(reply)                                            # …mientras hablamos
         out = GENERATED / f"imagen_{stamp}.jpg"
@@ -258,12 +286,12 @@ def main():
         else:
             speak("No encuentro esa ruta.")
     elif action == "ask":
-        speak(reply)
         remember(history, "asistente", reply)
+        speak(reply)
     else:
-        speak(reply if reply else "No tengo respuesta.")
         remember(history, "asistente", reply)
         log_entry(action="chat", question=question, reply=reply)
+        speak(reply if reply else "No tengo respuesta.")
 
 
 if __name__ == "__main__":

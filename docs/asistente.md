@@ -17,6 +17,42 @@ Equivalentes: menú del tray "💬 Conversar", o `simple-stt assist` en terminal
 "✋ Detener todo" (tray o `simple-stt stop`) para cualquier cosa en curso:
 grabación, transcripción (se descarta el resultado) o respuesta.
 
+**Pregunta escrita (reuniones):** `simple-stt ask "tu pregunta"` entra al
+mismo pipeline como si la hubieras dictado — sin micrófono ni whisper, la
+respuesta suena igual. Si el asistente estaba hablando, lo interrumpe y
+atiende la nueva pregunta.
+
+**Ventana de conversación** (`chat.py`; tray → "🗨 Ventana de conversación"
+o `simple-stt chat`): burbujas con el hilo reciente (lee
+`generated/history.json`, se refresca sola y muestra "pensando…" mientras
+llega la respuesta), campo de texto (Enter → `simple-stt ask`), botón 🎙
+(`simple-stt assist`) y ✋ (`simple-stt stop`). En cada burbuja: 🔊 para
+volver a oír ese mensaje y ✕ para borrarlo solo a él del contexto. ➕
+empieza conversación nueva ya (la actual queda en el historial) y 🗑 borra
+la conversación entera sin archivar.
+
+**Historial (🕘):** al caducar la memoria (5 min sin hablar) la
+conversación no se pierde — assist.py la archiva en
+`generated/conversations/`. El botón 🕘 abre un diálogo con buscador y
+scroll (escala a cientos): doble clic retoma una conversación (vuelve a ser
+el contexto vivo, la activa se archiva antes), ✏ le pone un nombre amigable
+(alias en `generated/conv-names.json`; el archivo interno conserva su
+nombre y el alias sigue a la conversación al retomarla y re-archivarse) y
+🗑 la elimina del disco (con confirmación)
+— vacía `history.json`, que es el contexto que se envía a MiniMax, así que
+lo borrado deja de viajar al modelo. Instancia única
+(GtkApplication): abrirla de nuevo solo la trae al frente. Muestra la
+ventana de memoria conversacional (5 min / 12 turnos), no un historial
+eterno — el historial completo con archivos está en `catalog.jsonl`.
+
+**Modo "IA lista"** (`simple-stt warm [on|off]` o checkbox "⚡ IA siempre
+lista" del tray): precarga whisper y lanza `speak.py --serve` (servidor
+Kokoro residente, socket `$XDG_RUNTIME_DIR/simple-stt-speak.sock`, ~500 MB).
+`speak.py` detecta el servidor solo y le manda el texto → se ahorra ~1 s de
+carga por respuesta; la interrupción sigue funcionando (al morir el cliente
+el servidor corta el audio). Al desactivarlo se libera toda la memoria y el
+sistema vuelve al modo bajo demanda de siempre.
+
 El progreso por etapas se ve en dos sitios que muestran lo mismo:
 🔴 grabando → ⏳ transcribiendo → 🧠 «tu pregunta» + pensando → 🔊 respuesta.
 
@@ -81,7 +117,7 @@ prompt original).
   propósito: el matching difuso lo hace el LLM leyendo descripciones; migrar a
   SQLite solo si el catálogo deja de caber en el prompt.
 - **`generated/history.json`** — conversación reciente (máx. 12 turnos, caduca
-  a los 10 min → `HISTORY_TTL`). Permite seguimientos: "haz una canción sobre
+  a los 5 min → `HISTORY_TTL`). Permite seguimientos: "haz una canción sobre
   el descanso" … "también agrega el café de la mañana" → un solo prompt
   combinado. El turno del usuario se guarda antes de ejecutar, así que
   sobrevive aunque interrumpas a mitad.
