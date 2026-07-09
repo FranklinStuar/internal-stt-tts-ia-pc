@@ -217,6 +217,17 @@ impl Daemon {
                 }
             }
             Cmd::Injected(result) => match result {
+                Ok(INJECTOR_STUCK) => {
+                    // El hilo inyector quedó bloqueado dentro de enigo: se
+                    // abandona (no se puede matar con seguridad) y se crea otro.
+                    if let Ok(inj) = inject::Injector::spawn() {
+                        self.injector = inj;
+                    }
+                    self.notify(
+                        "Simple STT 📋",
+                        "El tecleo se colgó; el texto está en el portapapeles (Ctrl+V). Inyector reiniciado.",
+                    );
+                }
                 Ok("clipboard") => {
                     self.notify(
                         "Simple STT 📋",
@@ -375,10 +386,18 @@ impl Daemon {
             .type_text(text.to_string(), self.cfg.injection.clone(), reply_tx);
         // Espera el resultado sin bloquear el bucle principal.
         let tx = self.tx.clone();
+        let text = text.to_string();
         std::thread::spawn(move || {
-            if let Ok(result) = reply_rx.recv() {
-                let _ = tx.send(Cmd::Injected(result));
-            }
+            // Watchdog: enigo puede colgarse sin timeout (handshake del portal o
+            // socket EIS parado). Si el inyector no contesta, el texto va al
+            // portapapeles con wl-copy (independiente de enigo) y se avisa.
+            let result = match reply_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(r) => r,
+                Err(_) => inject::via_clipboard(&text).map(|()| INJECTOR_STUCK).map_err(|e| {
+                    e.context("inyector colgado y el portapapeles también falló")
+                }),
+            };
+            let _ = tx.send(Cmd::Injected(result));
         });
     }
 
@@ -414,6 +433,10 @@ impl Daemon {
 
 /// Id fijo de la notificación de progreso (compartido con notify-send -r del assist_cmd).
 const STAGE_ID: u32 = 43121;
+
+/// Marcador: el watchdog de `deliver` copió al portapapeles porque el hilo
+/// inyector no respondió (enigo colgado); hay que recrear el inyector.
+const INJECTOR_STUCK: &str = "inyector colgado → portapapeles";
 
 /// Escribe una línea "ms|título|cuerpo" en el FIFO del widget OSD (osd.py).
 /// Apertura no bloqueante: sin lector (OSD apagado) falla con ENXIO y se ignora.
