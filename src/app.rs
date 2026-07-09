@@ -386,6 +386,7 @@ impl Daemon {
     /// anterior (grabando → transcribiendo → pensando → respuesta). El
     /// assist_cmd la actualiza también con `notify-send -r STAGE_ID`.
     fn notify_stage(&self, summary: &str, body: &str, ms: u32) {
+        osd_write(&format!("{ms}|{summary}|{body}"));
         if !self.cfg.notifications {
             return;
         }
@@ -414,6 +415,24 @@ impl Daemon {
 /// Id fijo de la notificación de progreso (compartido con notify-send -r del assist_cmd).
 const STAGE_ID: u32 = 43121;
 
+/// Escribe una línea "ms|título|cuerpo" en el FIFO del widget OSD (osd.py).
+/// Apertura no bloqueante: sin lector (OSD apagado) falla con ENXIO y se ignora.
+#[cfg(target_os = "linux")]
+fn osd_write(line: &str) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0o4000) // O_NONBLOCK
+        .open(format!("{run}/simple-stt-osd.fifo"))
+    {
+        let _ = writeln!(f, "{}", line.replace('\n', " "));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn osd_write(_line: &str) {}
+
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
@@ -441,9 +460,24 @@ pub fn run_daemon() -> Result<()> {
     let tray = crate::tray_linux::spawn(tx.clone())?;
     let set_tray: Box<dyn Fn(TrayState) + Send> =
         Box::new(move |s| tray.set_state(s));
+    // Widget OSD de etapas (osd.py): vive lo que vive el daemon.
+    let mut osd = (!cfg.osd_cmd.is_empty())
+        .then(|| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cfg.osd_cmd)
+                .spawn()
+                .map_err(|e| eprintln!("no pude lanzar osd_cmd: {e:#}"))
+                .ok()
+        })
+        .flatten();
     let daemon = Daemon::new(cfg, tx, set_tray)?;
     eprintln!("simple-stt listo. Usa `simple-stt toggle` (Ctrl+Alt+M) para dictar.");
     run_loop(daemon, rx);
+    if let Some(c) = osd.as_mut() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     ipc::cleanup_socket();
     Ok(())
 }

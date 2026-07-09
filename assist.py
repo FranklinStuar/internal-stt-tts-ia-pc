@@ -12,9 +12,11 @@ hablan con speak.py (Kokoro local). Corre en el grupo de procesos del daemon:
 Ctrl+Alt+V / "Detener todo" lo interrumpe entero.
 """
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +28,9 @@ HISTORY = GENERATED / "history.json"
 HISTORY_TTL = 600  # s sin hablar → conversación nueva
 MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
 SPEAK = str(HERE / "speak.py")
+# rápido sin thinking para conversar; el profundo solo refina prompts creativos
+FAST_MODEL = "MiniMax-M2.7-highspeed"
+DEEP_MODEL = "MiniMax-M3"
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
 {"action":"chat|search|music|image|play|open|ask","prompt":"...","file":"...","reply":"..."}
@@ -50,7 +55,16 @@ Catálogo de creaciones (fecha | tipo | descripción | ruta):
 {catalog}"""
 
 
+OSD_FIFO = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "simple-stt-osd.fifo"
+
+
 def notify(title, body):
+    try:  # widget OSD del daemon; sin lector (ENXIO) se ignora
+        fd = os.open(OSD_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"8000|{title}|{body}".replace("\n", " ") + "\n")
+    except OSError:
+        pass
     subprocess.run(
         ["notify-send", "-r", "43121", "-a", "simple-stt", "-t", "8000", title, body],
         check=False,
@@ -71,8 +85,27 @@ def mmx(*args, timeout=300):
     return r.stdout.strip()
 
 
-def chat(system, message):
-    return mmx("text", "chat", "--system", system, "--message", message)
+def chat(system, message, model=FAST_MODEL):
+    return mmx("text", "chat", "--model", model, "--system", system,
+               "--message", message)
+
+
+def refine_in_background(kind, prompt):
+    """Lanza a M3 a enriquecer el prompt creativo; se recoge tras hablar el aviso."""
+    box = {}
+
+    def work():
+        box["p"] = chat(
+            f"Eres experto en prompts de generación de {kind}. Reescribe la petición "
+            "como un prompt rico y concreto en inglés (género/estilo, ánimo, "
+            "instrumentación o composición, detalles). Devuelve SOLO el prompt.",
+            prompt,
+            model=DEEP_MODEL,
+        )
+
+    t = threading.Thread(target=work)
+    t.start()
+    return lambda: (t.join(timeout=90), box.get("p"))[1]
 
 
 def load_history():
@@ -173,11 +206,12 @@ def main():
         remember(history, "asistente", answer or "búsqueda sin resultados")
         log_entry(action=action, question=question, prompt=prompt, reply=answer)
     elif action == "music":
-        speak(reply)
+        get_refined = refine_in_background("música", prompt)  # M3 piensa…
+        speak(reply)                                          # …mientras hablamos
         out = GENERATED / f"cancion_{stamp}.mp3"
         notify("Simple STT 🎵", "Generando música… (~2 min)")
-        mmx("music", "generate", "--prompt", prompt, "--lyrics-optimizer",
-            "--out", str(out), timeout=600)
+        mmx("music", "generate", "--prompt", get_refined() or prompt,
+            "--lyrics-optimizer", "--out", str(out), timeout=600)
         if out.exists():
             log_entry(action=action, question=question, prompt=prompt, file=str(out))
             remember(history, "asistente", f"Generé la canción ({prompt}) en {out.name}")
@@ -189,10 +223,12 @@ def main():
         else:
             speak("Falló la generación de la canción.")
     elif action == "image":
-        speak(reply)
+        get_refined = refine_in_background("imágenes", prompt)  # M3 piensa…
+        speak(reply)                                            # …mientras hablamos
         out = GENERATED / f"imagen_{stamp}.jpg"
         notify("Simple STT 🖼️", "Generando imagen…")
-        mmx("image", "generate", "--prompt", prompt, "--out", str(out))
+        mmx("image", "generate", "--prompt", get_refined() or prompt,
+            "--out", str(out))
         if out.exists():
             log_entry(action=action, question=question, prompt=prompt, file=str(out))
             remember(history, "asistente", f"Generé la imagen ({prompt}) en {out.name}")

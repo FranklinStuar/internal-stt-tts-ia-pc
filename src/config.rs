@@ -38,6 +38,9 @@ pub struct Config {
     /// reproducir la respuesta (cerebro | tts). Corre en su propio grupo de
     /// procesos para poder interrumpirlo con el mismo atajo.
     pub assist_cmd: String,
+    /// Comando del widget OSD (osd.py): el daemon lo lanza al arrancar y lo
+    /// cierra al salir. Vacío = sin OSD. Lee el FIFO simple-stt-osd.fifo.
+    pub osd_cmd: String,
 }
 
 impl Default for Config {
@@ -62,6 +65,7 @@ impl Default for Config {
             hotkey_assist_linux: "Ctrl+Alt+V".to_string(),
             // notify-send -r 43121 actualiza la notificación de progreso del daemon (STAGE_ID).
             assist_cmd: "q=\"$(cat)\"; resp=\"$(mmx text chat --quiet --system 'Eres un asistente de voz en español. Responde breve: máximo cuatro frases habladas, sin markdown, sin listas, sin URLs.' --message \"Usuario: $q\")\" && notify-send -r 43121 -a simple-stt -t 8000 'Simple STT 🔊' \"$resp\"; printf '%s' \"$resp\" | speak.py".to_string(),
+            osd_cmd: String::new(),
         }
     }
 }

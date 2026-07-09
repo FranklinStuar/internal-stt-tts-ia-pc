@@ -74,7 +74,10 @@ por stdin a `assist_cmd` (config) — un pipeline shell (`assist.py`, ver
 interrumpir. `Cmd::StopAll` es el superconjunto: mata el pipeline, cancela la
 grabación y sube la generación para descartar cualquier transcripción en vuelo.
 El progreso se muestra en una única notificación que se va reemplazando (id
-fijo `STAGE_ID = 43121`, compartido con el `notify-send -r` de assist.py).
+fijo `STAGE_ID = 43121`, compartido con el `notify-send -r` de assist.py) y en
+el widget OSD (`osd.py`, GTK3): `notify_stage` escribe `ms|título|cuerpo` en el
+FIFO `$XDG_RUNTIME_DIR/simple-stt-osd.fifo` con apertura no bloqueante (sin
+lector se ignora). El daemon lanza `osd_cmd` al arrancar y lo mata al salir.
 
 ### El patrón de "generation"
 

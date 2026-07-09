@@ -116,6 +116,9 @@ hotkey_assist_linux = "Ctrl+Alt+V"
 # (ver docs/asistente.md)
 assist_cmd = '''/ruta/al/proyecto/assist.py'''
 
+# widget OSD de etapas (caja flotante abajo-centro); vacío = solo notificaciones
+osd_cmd = '''/ruta/al/proyecto/osd.py'''
+
 # otro modelo (ruta y URL de descarga); debe ser formato ggml de whisper.cpp
 # model_path = "~/.local/share/simple-stt/models/ggml-base-q5_1.bin"
 # model_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"

@@ -17,9 +17,17 @@ Equivalentes: menú del tray "💬 Conversar", o `simple-stt assist` en terminal
 "✋ Detener todo" (tray o `simple-stt stop`) para cualquier cosa en curso:
 grabación, transcripción (se descarta el resultado) o respuesta.
 
-Una sola notificación muestra el progreso por etapas y se va actualizando:
+El progreso por etapas se ve en dos sitios que muestran lo mismo:
 🔴 grabando → ⏳ transcribiendo → 🧠 «tu pregunta» + pensando → 🔊 respuesta.
-(Id fijo `43121`; `assist.py` la actualiza con `notify-send -r`.)
+
+- **Widget OSD** (`osd.py`): caja flotante abajo-centro de la pantalla, estilo
+  Siri/Spotlight. El daemon lo lanza al arrancar (`osd_cmd` en config) y le
+  escribe líneas `ms|título|cuerpo` por el FIFO
+  `$XDG_RUNTIME_DIR/simple-stt-osd.fifo`; con `ms ≤ 10000` se oculta solo.
+  GTK3 sobre XWayland porque en KDE Wayland una ventana normal no puede
+  posicionarse ni quedar siempre encima sin layer-shell.
+- **Notificación** de respaldo (id fijo `43121`, se va reemplazando;
+  `assist.py` la actualiza con `notify-send -r`).
 
 ## Flujo
 
@@ -39,6 +47,19 @@ El daemon (Rust) solo conoce el contrato de `assist_cmd`: recibe la pregunta
 transcrita por stdin y debe sonar. Todo lo demás vive en `assist.py` — cambiar
 de cerebro (p. ej. a un agente local) es editar una línea de config, sin
 recompilar.
+
+## Dos modelos: rápido para hablar, profundo para crear
+
+- `FAST_MODEL = MiniMax-M2.7-highspeed` — router y toda respuesta hablada
+  (sin thinking: contesta en segundos).
+- `DEEP_MODEL = MiniMax-M3` — solo para refinar prompts creativos (música e
+  imagen), donde el thinking sí aporta.
+
+El refinado corre **en paralelo** (`refine_in_background`, hilo + closure
+estilo promesa de JS): mientras M3 piensa el prompt rico en inglés, el
+asistente ya está avisando por voz que empieza a generar; al terminar de
+hablar recoge el resultado (`join` con timeout de 90 s, si no llega usa el
+prompt original).
 
 ## Acciones del router (`assist.py`)
 
