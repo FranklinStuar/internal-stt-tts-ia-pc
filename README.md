@@ -31,6 +31,12 @@ simple-stt selftest  # prueba la inyección (escribe un espacio donde esté el f
 simple-stt stt f.wav # transcribe un WAV y lo imprime (depuración)
 ```
 
+## Voz (TTS)
+
+`./speak.py "texto"` habla en local con Kokoro-82M (streaming por frases,
+~1s hasta la primera palabra). Salidas en `generated/`. Detalles, voces,
+rendimiento y reinstalación: [docs/tts.md](docs/tts.md).
+
 ## Instalación
 
 ### Linux (Manjaro / KDE)
