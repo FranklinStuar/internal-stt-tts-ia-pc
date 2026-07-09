@@ -13,6 +13,12 @@ use crate::stt;
 
 pub enum Cmd {
     Toggle,
+    /// Asistente de voz: graba pregunta / termina grabación / interrumpe respuesta.
+    Assist,
+    /// Pipeline del asistente terminado (generación, éxito).
+    AssistDone(u64, bool),
+    /// Detiene todo: grabación, transcripción en curso (se descarta) y respuesta hablada.
+    StopAll,
     Cancel,
     Quit,
     Status(UnixStream),
@@ -47,6 +53,10 @@ pub struct Daemon {
     injector: inject::Injector,
     engine: Option<Arc<stt::Engine>>,
     state: State,
+    /// La grabación en curso es para el asistente (respuesta hablada), no dictado.
+    assist: bool,
+    /// pgid del pipeline del asistente mientras habla (para interrumpirlo).
+    speaking: Arc<std::sync::Mutex<Option<i32>>>,
     generation: u64,
     tx: Sender<Cmd>,
     set_tray: Box<dyn Fn(TrayState) + Send>,
@@ -67,6 +77,8 @@ impl Daemon {
             injector,
             engine: None,
             state: State::Idle,
+            assist: false,
+            speaking: Arc::new(std::sync::Mutex::new(None)),
             generation: 0,
             tx,
             set_tray,
@@ -98,26 +110,75 @@ impl Daemon {
     pub fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Toggle => match self.state {
-                State::Idle => self.start_recording(),
+                State::Idle => {
+                    self.assist = false;
+                    self.start_recording();
+                }
                 State::Recording => self.finish_recording(),
                 State::Busy => {
                     self.notify("Simple STT", "Aún transcribiendo, espera un momento…");
                 }
             },
+            Cmd::Assist => {
+                let playing = self.speaking.lock().unwrap().take();
+                if let Some(pgid) = playing {
+                    // SAFETY: kill(-pgid) señala al grupo de procesos del pipeline.
+                    unsafe { libc_kill(-pgid, 15) };
+                    self.notify_stage("Simple STT ✋", "Respuesta interrumpida", 2500);
+                    (self.set_tray)(TrayState::Idle);
+                } else {
+                    match self.state {
+                        State::Idle => {
+                            self.assist = true;
+                            self.start_recording();
+                        }
+                        State::Recording if self.assist => self.finish_recording(),
+                        State::Recording => {
+                            self.notify("Simple STT", "Hay un dictado en curso (Ctrl+Alt+M para terminarlo)");
+                        }
+                        State::Busy => {
+                            self.notify("Simple STT", "Aún transcribiendo, espera un momento…");
+                        }
+                    }
+                }
+            }
+            Cmd::AssistDone(generation, ok) => {
+                if generation == self.generation && matches!(self.state, State::Idle) {
+                    (self.set_tray)(TrayState::Idle);
+                }
+                if !ok {
+                    self.notify("Simple STT — error", "El asistente falló (revisa el journal)");
+                }
+            }
+            Cmd::StopAll => {
+                let playing = self.speaking.lock().unwrap().take();
+                if let Some(pgid) = playing {
+                    // SAFETY: señala al grupo de procesos del pipeline.
+                    unsafe { libc_kill(-pgid, 15) };
+                }
+                if matches!(self.state, State::Recording) {
+                    self.recorder.cancel();
+                }
+                // Descarta cualquier Done/AutoStop en vuelo (whisper termina al vacío).
+                self.generation += 1;
+                self.assist = false;
+                self.state = State::Idle;
+                (self.set_tray)(TrayState::Idle);
+                self.notify_stage("Simple STT ✋", "Detenido", 2000);
+            }
             Cmd::Cancel => {
                 if matches!(self.state, State::Recording) {
                     self.generation += 1;
                     self.recorder.cancel();
                     self.state = State::Idle;
                     (self.set_tray)(TrayState::Idle);
-                    self.notify("Simple STT", "Grabación descartada");
+                    self.notify_stage("Simple STT", "Grabación descartada", 2500);
                 }
             }
             Cmd::AutoStop(generation) => {
                 if generation == self.generation
                     && matches!(self.state, State::Recording)
                 {
-                    self.notify("Simple STT", "Tope de grabación alcanzado, transcribiendo…");
                     self.finish_recording();
                 }
             }
@@ -126,18 +187,32 @@ impl Daemon {
                     return true; // resultado de una grabación cancelada
                 }
                 self.state = State::Idle;
-                (self.set_tray)(TrayState::Idle);
+                let assist = std::mem::take(&mut self.assist);
                 match result {
                     Ok(text) if text.is_empty() => {
-                        self.notify("Simple STT", "No se detectó habla");
+                        (self.set_tray)(TrayState::Idle);
+                        self.notify_stage("Simple STT", "No se detectó habla", 2500);
                     }
                     Ok(text) => {
                         self.broadcast(&text);
-                        self.deliver(&text);
+                        if assist {
+                            // tray sigue en Busy hasta AssistDone
+                            self.notify_stage(
+                                "Simple STT 🧠",
+                                &format!("«{text}»\nPensando…"),
+                                120_000,
+                            );
+                            self.run_assist(&text);
+                        } else {
+                            (self.set_tray)(TrayState::Idle);
+                            self.notify_stage("Simple STT ✍️", &text, 3000);
+                            self.deliver(&text);
+                        }
                     }
                     Err(e) => {
+                        (self.set_tray)(TrayState::Idle);
                         eprintln!("error de transcripción: {e:#}");
-                        self.notify("Simple STT — error", &format!("{e:#}"));
+                        self.notify_stage("Simple STT — error", &format!("{e:#}"), 5000);
                     }
                 }
             }
@@ -203,7 +278,12 @@ impl Daemon {
         self.recorder.start();
         self.state = State::Recording;
         (self.set_tray)(TrayState::Recording);
-        self.notify("Simple STT 🔴", "Grabando… (mismo atajo para terminar)");
+        let que = if self.assist { "pregunta" } else { "dictado" };
+        self.notify_stage(
+            "Simple STT 🔴",
+            &format!("Grabando {que}… (mismo atajo para terminar)"),
+            self.cfg.max_seconds as u32 * 1000,
+        );
         let generation = self.generation;
         let tx = self.tx.clone();
         let max = self.cfg.max_seconds;
@@ -225,6 +305,7 @@ impl Daemon {
         };
         self.state = State::Busy;
         (self.set_tray)(TrayState::Busy);
+        self.notify_stage("Simple STT ⏳", "Transcribiendo…", 60_000);
         let engine = self.engine.clone().expect("engine cargado al grabar");
         let generation = self.generation;
         let tx = self.tx.clone();
@@ -233,6 +314,47 @@ impl Daemon {
             .spawn(move || {
                 let result = engine.transcribe(&samples);
                 let _ = tx.send(Cmd::Done(generation, result));
+            })
+            .ok();
+    }
+
+    /// Lanza el pipeline del asistente (cerebro | tts) con la pregunta por stdin.
+    /// Corre en su propio grupo de procesos: Cmd::Assist lo mata para interrumpir.
+    fn run_assist(&mut self, text: &str) {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = match std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&self.cfg.assist_cmd)
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no pude lanzar assist_cmd: {e:#}");
+                self.notify("Simple STT — error", &format!("Asistente: {e}"));
+                (self.set_tray)(TrayState::Idle);
+                return;
+            }
+        };
+        let pgid = child.id() as i32;
+        *self.speaking.lock().unwrap() = Some(pgid);
+        let mut stdin = child.stdin.take();
+        let question = text.to_string();
+        let speaking = self.speaking.clone();
+        let tx = self.tx.clone();
+        let generation = self.generation;
+        std::thread::Builder::new()
+            .name("assist".into())
+            .spawn(move || {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(question.as_bytes());
+                } // el drop cierra stdin → EOF para $(cat)
+                let status = child.wait();
+                // Si Cmd::Assist ya hizo take() (interrupción), no es un fallo.
+                let interrupted = speaking.lock().unwrap().take() != Some(pgid);
+                let ok = interrupted || matches!(&status, Ok(s) if s.success());
+                let _ = tx.send(Cmd::AssistDone(generation, ok));
             })
             .ok();
     }
@@ -260,6 +382,22 @@ impl Daemon {
         });
     }
 
+    /// Notificación de progreso: siempre el mismo id, cada etapa reemplaza a la
+    /// anterior (grabando → transcribiendo → pensando → respuesta). El
+    /// assist_cmd la actualiza también con `notify-send -r STAGE_ID`.
+    fn notify_stage(&self, summary: &str, body: &str, ms: u32) {
+        if !self.cfg.notifications {
+            return;
+        }
+        let _ = notify_rust::Notification::new()
+            .appname("simple-stt")
+            .id(STAGE_ID)
+            .summary(summary)
+            .body(body)
+            .timeout(notify_rust::Timeout::Milliseconds(ms))
+            .show();
+    }
+
     fn notify(&self, summary: &str, body: &str) {
         if !self.cfg.notifications {
             return;
@@ -271,6 +409,14 @@ impl Daemon {
             .timeout(notify_rust::Timeout::Milliseconds(2500))
             .show();
     }
+}
+
+/// Id fijo de la notificación de progreso (compartido con notify-send -r del assist_cmd).
+const STAGE_ID: u32 = 43121;
+
+extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Bucle principal compartido: consume comandos hasta Quit.
@@ -287,7 +433,11 @@ pub fn run_daemon() -> Result<()> {
     let cfg = Config::load()?;
     let (tx, rx) = std::sync::mpsc::channel();
     ipc::spawn_listener(tx.clone())?;
-    crate::hotkey_linux::spawn(tx.clone(), cfg.hotkey_linux.clone());
+    crate::hotkey_linux::spawn(
+        tx.clone(),
+        cfg.hotkey_linux.clone(),
+        cfg.hotkey_assist_linux.clone(),
+    );
     let tray = crate::tray_linux::spawn(tx.clone())?;
     let set_tray: Box<dyn Fn(TrayState) + Send> =
         Box::new(move |s| tray.set_state(s));

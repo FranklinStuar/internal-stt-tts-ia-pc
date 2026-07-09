@@ -21,7 +21,9 @@ simple-stt — dictado por voz que escribe donde tengas el foco
 Uso:
   simple-stt daemon    Arranca el daemon (tray + micrófono). Por defecto si no hay argumentos.
   simple-stt toggle    Inicia/detiene la grabación (asócialo a Ctrl+Alt+M).
+  simple-stt assist    Pregunta al asistente de voz / interrumpe su respuesta (Ctrl+Alt+V).
   simple-stt cancel    Descarta la grabación en curso.
+  simple-stt stop      Detiene todo: grabación, transcripción y respuesta hablada.
   simple-stt status    Estado del daemon.
   simple-stt quit      Cierra el daemon.
   simple-stt test      Abre la ventana de pruebas (dicta y ve el texto en vivo).
@@ -34,7 +36,9 @@ fn main() -> Result<()> {
     match arg.as_deref() {
         None | Some("daemon") => app::run_daemon(),
         Some("toggle") => ipc::send_command("toggle"),
+        Some("assist") => ipc::send_command("assist"),
         Some("cancel") => ipc::send_command("cancel"),
+        Some("stop") => ipc::send_command("stop"),
         Some("status") => ipc::send_command("status"),
         Some("quit") => ipc::send_command("quit"),
         Some("selftest") => ipc::send_command("selftest"),

@@ -32,6 +32,12 @@ pub struct Config {
     /// Hotkey global en Linux/KDE; el daemon lo registra en KGlobalAccel.
     /// También puedes cambiarlo en Preferencias del sistema → Atajos → simple-stt.
     pub hotkey_linux: String,
+    /// Hotkey del asistente de voz (pregunta → respuesta hablada; también interrumpe).
+    pub hotkey_assist_linux: String,
+    /// Pipeline shell del asistente: recibe la transcripción por stdin y debe
+    /// reproducir la respuesta (cerebro | tts). Corre en su propio grupo de
+    /// procesos para poder interrumpirlo con el mismo atajo.
+    pub assist_cmd: String,
 }
 
 impl Default for Config {
@@ -53,6 +59,9 @@ impl Default for Config {
             notifications: true,
             hotkey_mac: "Cmd+Alt+M".to_string(),
             hotkey_linux: "Ctrl+Alt+M".to_string(),
+            hotkey_assist_linux: "Ctrl+Alt+V".to_string(),
+            // notify-send -r 43121 actualiza la notificación de progreso del daemon (STAGE_ID).
+            assist_cmd: "q=\"$(cat)\"; resp=\"$(mmx text chat --quiet --system 'Eres un asistente de voz en español. Responde breve: máximo cuatro frases habladas, sin markdown, sin listas, sin URLs.' --message \"Usuario: $q\")\" && notify-send -r 43121 -a simple-stt -t 8000 'Simple STT 🔊' \"$resp\"; printf '%s' \"$resp\" | speak.py".to_string(),
         }
     }
 }

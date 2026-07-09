@@ -72,10 +72,18 @@ impl ksni::Tray for SttTray {
             }
             .into(),
             StandardItem {
-                label: "Cancelar grabación".into(),
-                enabled: matches!(self.state, TrayState::Recording),
+                label: "💬 Conversar".into(),
+                enabled: !matches!(self.state, TrayState::Busy),
                 activate: Box::new(|t: &mut Self| {
-                    let _ = t.tx.send(Cmd::Cancel);
+                    let _ = t.tx.send(Cmd::Assist);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "✋ Detener todo".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Cmd::StopAll);
                 }),
                 ..Default::default()
             }

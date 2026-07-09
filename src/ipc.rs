@@ -87,6 +87,8 @@ fn handle_client(stream: UnixStream, tx: &Sender<Cmd>) {
     }
     match line.trim() {
         "toggle" => ack_and_send(stream, tx, Cmd::Toggle),
+        "assist" => ack_and_send(stream, tx, Cmd::Assist),
+        "stop" => ack_and_send(stream, tx, Cmd::StopAll),
         "cancel" => ack_and_send(stream, tx, Cmd::Cancel),
         "quit" => ack_and_send(stream, tx, Cmd::Quit),
         // status/selftest responde el propio daemon escribiendo en el stream
