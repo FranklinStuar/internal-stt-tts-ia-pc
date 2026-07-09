@@ -65,6 +65,15 @@ El progreso por etapas se ve en dos sitios que muestran lo mismo:
 - **Notificación** de respaldo (id fijo `43121`, se va reemplazando;
   `assist.py` la actualiza con `notify-send -r`).
 
+## Diagnóstico y logs
+
+Cuando algo falla (imagen, canción, TTS, conversación), todo queda en
+`logs/<script>.log` con timestamp, contexto y traceback. Ver
+[docs/logs.md](logs.md) para la guía completa. Caso típico: pedir una imagen
+de "1920px" y ver por qué salió mal — si el prompt refinado se pasa del
+límite de mmx (>1500 chars) el log explica el truncado; si mmx murió con
+exit≠0, queda registrado el `stderr` real.
+
 ## Flujo
 
 ```

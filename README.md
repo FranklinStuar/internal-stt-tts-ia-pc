@@ -44,6 +44,10 @@ reproducir lo ya creado ("reproduce la cumbia del café") y abrir carpetas o
 archivos ("muéstrame los screenshots"). El mismo atajo interrumpe la
 respuesta. Detalles: [docs/asistente.md](docs/asistente.md).
 
+Cuando algo falla (imagen, canción, TTS, conversación) queda registrado en
+`logs/<script>.log` con timestamp y traceback. Guía de diagnóstico:
+[docs/logs.md](docs/logs.md).
+
 - **Pregunta escrita**: `simple-stt ask "¿qué hora es en Tokio?"` — mismo
   cerebro y respuesta hablada, sin micrófono (útil en reuniones).
 - **Ventana de conversación** (tray → "🗨 Ventana de conversación" o

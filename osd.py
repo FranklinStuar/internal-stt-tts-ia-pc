@@ -11,6 +11,7 @@ GTK3 sobre XWayland (GDK_BACKEND=x11): en KDE Wayland una ventana nativa no
 puede posicionarse ni quedar siempre encima sin layer-shell; por X11 sí.
 """
 import os
+import sys
 import threading
 
 os.environ["GDK_BACKEND"] = "x11"
@@ -20,6 +21,10 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+from log import get_logger
+
+log = get_logger("osd")
 
 FIFO = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "simple-stt-osd.fifo")
 
@@ -123,8 +128,15 @@ def reader(osd):
 
 def main():
     if not os.path.exists(FIFO):
-        os.mkfifo(FIFO, 0o600)
-    osd = Osd()
+        try:
+            os.mkfifo(FIFO, 0o600)
+        except OSError as e:
+            log.error("mkfifo %s falló · %s", FIFO, e)
+    try:
+        osd = Osd()
+    except Exception as e:
+        log.exception("Osd() crasheó · %s", e)
+        sys.exit(1)
     threading.Thread(target=reader, args=(osd,), daemon=True).start()
     Gtk.main()
 
