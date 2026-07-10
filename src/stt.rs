@@ -121,10 +121,29 @@ pub fn is_silent(pending: &[f32]) -> bool {
     rms < SILENCE_RMS
 }
 
+// Frases que whisper (entrenado con subtítulos de YouTube) alucina sobre
+// silencio o ruido: "¡Suscríbete!", créditos de Amara, etc. En dictado real
+// no aparecen, así que un segmento que las contiene es basura, no habla.
+// ponytail: lista afinable; añade la que veas alucinar en logs.
+const HALLUCINATIONS: &[&str] = &[
+    "suscríbete",
+    "suscribete",
+    "suscríbanse",
+    "suscribirte",
+    "amara.org",
+    "subtítulos realizados por",
+    "subtitulos realizados por",
+    "subtítulos por la comunidad",
+];
+
 fn clean(raw: &str) -> String {
     let t = raw.trim();
     // whisper marca ruido/no-habla con corchetes o paréntesis tipo [Música], (aplausos)
     if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
+        return String::new();
+    }
+    let low = t.to_lowercase();
+    if HALLUCINATIONS.iter().any(|h| low.contains(h)) {
         return String::new();
     }
     t.to_string()
@@ -155,5 +174,14 @@ mod tests {
     fn forced_cut_on_monologue() {
         let buf = vec![0.2f32; MAX_SAMPLES + 1000]; // > 12 s sin pausa
         assert_eq!(next_segment(&buf), Some(MAX_SAMPLES));
+    }
+
+    #[test]
+    fn clean_drops_hallucinations() {
+        assert_eq!(clean("¡Suscríbete!"), "");
+        assert_eq!(clean("Subtítulos realizados por la comunidad de Amara.org"), "");
+        assert_eq!(clean("[Música]"), "");
+        // habla real intacta
+        assert_eq!(clean("  hola qué tal  "), "hola qué tal");
     }
 }
