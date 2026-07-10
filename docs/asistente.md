@@ -97,8 +97,8 @@ recompilar.
 
 - `FAST_MODEL = MiniMax-M2.7-highspeed` — router y toda respuesta hablada
   (sin thinking: contesta en segundos).
-- `DEEP_MODEL = MiniMax-M3` — solo para refinar prompts creativos (música e
-  imagen), donde el thinking sí aporta.
+- `DEEP_MODEL = MiniMax-M3` — refinar prompts creativos (música e imagen) y
+  sintetizar los informes de `research`, donde el thinking sí aporta.
 
 El refinado corre **en paralelo** (`refine_in_background`, hilo + closure
 estilo promesa de JS): mientras M3 piensa el prompt rico en inglés, el
@@ -112,6 +112,7 @@ prompt original).
 |---|---|---|
 | `chat` | conocimiento general | responde directo (máx. 4 frases habladas) |
 | `search` | actualidad, clima, datos locales | busca en web y responde empezando con "Según la web," |
+| `research` | "investiga a fondo…", informe, comparar | varias búsquedas → informe visual (PDF + HTML con gráficas y diagramas), lo abre y resume. Ver [research.md](research.md) |
 | `music` | "hazme una canción…" | `mmx music generate` → `generated/cancion_*.mp3` → la reproduce |
 | `image` | "crea una imagen…" | `mmx image generate` → `generated/imagen_*.jpg` → la abre |
 | `play` | "reproduce la cumbia del café" | busca en el catálogo y reproduce **sin regenerar** |
