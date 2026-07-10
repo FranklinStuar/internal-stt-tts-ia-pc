@@ -44,8 +44,9 @@ _DIM_RE = re.compile(r"(\d{3,4})\s*[xX×]\s*(\d{3,4})")
 _WIDTH_RE = re.compile(r"(\d{3,4})\s*(?:px|p[ií]xeles|pixeles)", re.I)
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
-{"action":"chat|search|music|image|play|open|ask","prompt":"...","file":"...","reply":"..."}
-- search: actualidad, noticias, clima, horarios, eventos, datos locales o que cambian con el tiempo. prompt = consulta de búsqueda.
+{"action":"chat|search|research|music|image|play|open|ask","prompt":"...","file":"...","reply":"..."}
+- search: dato rápido y puntual (clima, hora, un precio, una noticia). prompt = consulta de búsqueda. Se responde hablando en pocas frases.
+- research: pide INVESTIGAR a fondo, un informe, un análisis, comparar opciones, o "investiga/averigua en detalle sobre X". prompt = tema a investigar. reply = aviso corto de que vas a investigar y tarda un momento. A diferencia de search, hace varias búsquedas y genera un informe escrito.
 - music: pide CREAR una canción o música nueva. prompt = descripción del estilo. reply = aviso corto de que empiezas a generarla y que tardará un par de minutos.
 - image: pide CREAR una imagen o dibujo nuevo. prompt = descripción detallada. reply = aviso corto.
 - play: pide reproducir/escuchar algo que ya está en el catálogo. file = ruta exacta del catálogo. reply = aviso corto.
@@ -113,6 +114,21 @@ def mmx(*args, timeout=300):
 def chat(system, message, model=FAST_MODEL):
     return mmx("text", "chat", "--model", model, "--system", system,
                "--message", message)
+
+
+def _subqueries(question):
+    """M3 parte la pregunta en 2-4 búsquedas web concretas. Fallback: [question]."""
+    raw = chat(
+        "Divide esta pregunta de investigación en 2 a 4 búsquedas web concretas y "
+        "complementarias. Devuelve SOLO un array JSON de strings, sin markdown.",
+        question, model=DEEP_MODEL)
+    m = re.search(r"\[.*\]", raw, re.S)
+    try:
+        qs = json.loads(m.group(0)) if m else []
+    except json.JSONDecodeError:
+        qs = []
+    qs = [q.strip() for q in qs if isinstance(q, str) and q.strip()][:4]
+    return qs or [question]
 
 
 def refine_in_background(kind, prompt):
@@ -309,6 +325,38 @@ def main():
         remember(history, "asistente", answer or "búsqueda sin resultados")
         log_entry(action=action, question=question, prompt=prompt, reply=answer)
         speak(answer or "La búsqueda no devolvió nada.")
+    elif action == "research":
+        notify("Simple STT 🔬", f"Investigando: {prompt}")
+        remember(history, "asistente", reply or "Investigando, dame un momento.")
+        speak(reply or "Investigando, dame un momento.")
+        subqs = _subqueries(prompt)
+        log.info("research · subconsultas=%s", subqs)
+        dossier = []
+        for q in subqs:
+            res = mmx("search", "query", "--q", q, "--output", "json")[:3000]
+            if res:
+                dossier.append(f"### {q}\n{res}")
+        if not dossier:
+            log.error("research sin resultados · prompt=%r", prompt)
+            speak("No encontré información para investigar eso.")
+        else:
+            report = chat(
+                "Eres analista de investigación. Con estos resultados de búsqueda "
+                "redacta un informe en español, en markdown: título, resumen "
+                "ejecutivo, hallazgos por sección y una conclusión. Cita datos "
+                "concretos y no inventes lo que no esté en los resultados.",
+                f"Pregunta: {question}\n\n" + "\n\n".join(dossier),
+                model=DEEP_MODEL)
+            out = GENERATED / f"research_{stamp}.md"
+            out.write_text(report or "", encoding="utf-8")
+            spoken = chat(
+                "Resume este informe en máximo cuatro frases habladas en español, "
+                "sin markdown, sin listas, sin URLs. Empieza con 'Según mi investigación,'.",
+                report[:4000])
+            remember(history, "asistente", spoken or f"Informe en {out.name}")
+            log_entry(action="research", question=question, prompt=prompt, file=str(out))
+            speak(spoken or f"Informe listo en {out.name}.")
+            subprocess.run(["xdg-open", str(out)], check=False)
     elif action == "music":
         remember(history, "asistente", reply)  # visible en la ventana ya
         get_refined = refine_in_background("música", prompt)  # M3 piensa…
