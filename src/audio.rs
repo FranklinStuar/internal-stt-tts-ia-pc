@@ -7,6 +7,9 @@ pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
 pub enum AudioCmd {
     Start,
+    /// Drena lo capturado hasta ahora (mono 16 kHz) sin cerrar el stream:
+    /// lectura incremental para el dictado por chunks.
+    Take(Sender<Vec<f32>>),
     /// Detiene y devuelve las muestras a 16 kHz mono.
     Stop(Sender<Result<Vec<f32>>>),
     Cancel,
@@ -14,6 +17,7 @@ pub enum AudioCmd {
 
 /// El stream de cpal no es Send, así que vive en su propio hilo
 /// y se controla por canal.
+#[derive(Clone)]
 pub struct Recorder {
     tx: Sender<AudioCmd>,
 }
@@ -33,6 +37,16 @@ impl Recorder {
 
     pub fn cancel(&self) {
         let _ = self.tx.send(AudioCmd::Cancel);
+    }
+
+    /// Muestras capturadas desde el último `take`/`start` (mono 16 kHz).
+    /// Vacío si no hay grabación activa. No cierra el stream.
+    pub fn take(&self) -> Vec<f32> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(AudioCmd::Take(tx)).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
     }
 
     pub fn stop(&self) -> Result<Vec<f32>> {
@@ -65,6 +79,16 @@ fn audio_thread(rx: Receiver<AudioCmd>) {
             }
             AudioCmd::Cancel => {
                 capture = None;
+            }
+            AudioCmd::Take(reply) => {
+                let out = match &capture {
+                    Some(c) => {
+                        let raw = std::mem::take(&mut *c.buf.lock().unwrap());
+                        to_whisper_mono(&raw, c.channels, c.sample_rate)
+                    }
+                    None => Vec::new(),
+                };
+                let _ = reply.send(out);
             }
             AudioCmd::Stop(reply) => {
                 let result = match capture.take() {

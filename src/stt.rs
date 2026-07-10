@@ -76,6 +76,51 @@ impl Engine {
     }
 }
 
+// --- Segmentación por pausas (VAD) para el dictado por chunks ---
+// Perillas de calibración: afínalas de oído según el ruido de fondo real.
+const FRAME: usize = 480; // 30 ms @ 16 kHz
+const SILENCE_RMS: f32 = 0.006; // frame por debajo = silencio
+const SILENCE_FRAMES: usize = 17; // ~510 ms de silencio cierran una frase
+const MAX_SAMPLES: usize = 16_000 * 12; // corte forzado a 12 s sin pausas
+
+/// Dado el buffer pendiente (mono 16 kHz), devuelve dónde cortar una frase ya
+/// terminada: fin de una racha de habla seguida de ≥ `SILENCE_FRAMES` de
+/// silencio, o `MAX_SAMPLES` si es un monólogo sin pausas. `None` = aún no.
+pub fn next_segment(pending: &[f32]) -> Option<usize> {
+    let voiced = |f: usize| -> bool {
+        let s = &pending[f * FRAME..(f * FRAME + FRAME).min(pending.len())];
+        let rms = (s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt();
+        rms >= SILENCE_RMS
+    };
+    let frames = pending.len() / FRAME;
+    let mut seen_speech = false;
+    let mut silence_run = 0usize;
+    for f in 0..frames {
+        if voiced(f) {
+            seen_speech = true;
+            silence_run = 0;
+        } else {
+            silence_run += 1;
+            // Fin de frase: hubo habla y ahora silencio suficiente. Cortar al
+            // inicio de la racha de silencio (el silencio queda en el pendiente).
+            if seen_speech && silence_run >= SILENCE_FRAMES {
+                return Some((f + 1 - silence_run) * FRAME);
+            }
+        }
+    }
+    if pending.len() >= MAX_SAMPLES {
+        return Some(MAX_SAMPLES);
+    }
+    None
+}
+
+/// ¿El pendiente es puro silencio? Para recortar pausas largas entre frases y
+/// no acumular buffer sin fin.
+pub fn is_silent(pending: &[f32]) -> bool {
+    let rms = (pending.iter().map(|x| x * x).sum::<f32>() / pending.len().max(1) as f32).sqrt();
+    rms < SILENCE_RMS
+}
+
 fn clean(raw: &str) -> String {
     let t = raw.trim();
     // whisper marca ruido/no-habla con corchetes o paréntesis tipo [Música], (aplausos)
@@ -83,4 +128,32 @@ fn clean(raw: &str) -> String {
         return String::new();
     }
     t.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_cuts_on_pause() {
+        // 0.5 s de habla + 0.6 s de silencio + 0.3 s de habla.
+        let mut buf = vec![0.2f32; 8_000]; // habla (RMS alto)
+        buf.extend(std::iter::repeat(0.0).take(9_600)); // silencio > SILENCE_FRAMES
+        buf.extend(std::iter::repeat(0.2).take(4_800)); // más habla
+        let cut = next_segment(&buf).expect("debe cortar tras la pausa");
+        // Corta al inicio del silencio (~8_000), no arrastra la 2ª frase.
+        assert!((7_500..8_500).contains(&cut), "cut = {cut}");
+    }
+
+    #[test]
+    fn no_cut_without_pause() {
+        let buf = vec![0.2f32; 16_000]; // 1 s de habla continua, corta
+        assert_eq!(next_segment(&buf), None);
+    }
+
+    #[test]
+    fn forced_cut_on_monologue() {
+        let buf = vec![0.2f32; MAX_SAMPLES + 1000]; // > 12 s sin pausa
+        assert_eq!(next_segment(&buf), Some(MAX_SAMPLES));
+    }
 }
