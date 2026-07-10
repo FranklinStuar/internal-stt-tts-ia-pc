@@ -19,6 +19,8 @@ pub enum Cmd {
     Ask(String),
     /// Modo "IA lista": whisper + servidor TTS en RAM. None = conmutar.
     Warm(Option<bool>),
+    /// Backend de voz: true = MiniMax (nube), false = Kokoro local. None = conmutar.
+    TtsBackend(Option<bool>),
     /// Abre la ventana de conversación (chat.py; instancia única, GtkApplication).
     OpenChat,
     /// Pipeline del asistente terminado (generación, éxito).
@@ -68,10 +70,38 @@ pub struct Daemon {
     warm: bool,
     /// Servidor TTS residente (speak.py --serve) mientras warm está activo.
     speak_server: Option<std::process::Child>,
+    /// Backend de voz activo: true = MiniMax (nube). Lo lee speak.py del archivo de estado.
+    tts_minimax: bool,
     tx: Sender<Cmd>,
     set_tray: Box<dyn Fn(TrayState) + Send>,
     set_warm: Box<dyn Fn(bool) + Send>,
+    set_tts: Box<dyn Fn(bool) + Send>,
     watchers: Vec<UnixStream>,
+}
+
+/// Archivo de estado que elige el backend de voz. Lo escribe el daemon, lo lee speak.py.
+fn tts_backend_file() -> std::path::PathBuf {
+    config::data_dir().join("tts-backend")
+}
+
+fn read_tts_minimax() -> bool {
+    std::fs::read_to_string(tts_backend_file())
+        .map(|s| s.trim() == "minimax")
+        .unwrap_or(false)
+}
+
+fn write_tts_minimax(minimax: bool) {
+    let path = tts_backend_file();
+    if minimax {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, "minimax") {
+            eprintln!("no pude escribir {}: {e:#}", path.display());
+        }
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 impl Daemon {
@@ -80,9 +110,11 @@ impl Daemon {
         tx: Sender<Cmd>,
         set_tray: Box<dyn Fn(TrayState) + Send>,
         set_warm: Box<dyn Fn(bool) + Send>,
+        set_tts: Box<dyn Fn(bool) + Send>,
     ) -> Result<Self> {
         let recorder = Recorder::spawn()?;
         let injector = inject::Injector::spawn()?;
+        let tts_minimax = read_tts_minimax();
         let mut daemon = Self {
             cfg,
             recorder,
@@ -94,11 +126,15 @@ impl Daemon {
             generation: 0,
             warm: false,
             speak_server: None,
+            tts_minimax,
             tx,
             set_tray,
             set_warm,
+            set_tts,
             watchers: Vec::new(),
         };
+        // Refleja en el tray el backend persistido al arrancar.
+        (daemon.set_tts)(daemon.tts_minimax);
         if daemon.cfg.preload_model {
             daemon.load_engine()?;
         }
@@ -191,6 +227,18 @@ impl Daemon {
                 } else {
                     self.warm_off();
                 }
+            }
+            Cmd::TtsBackend(want) => {
+                let want = want.unwrap_or(!self.tts_minimax);
+                if want != self.tts_minimax {
+                    self.tts_minimax = want;
+                    write_tts_minimax(want);
+                }
+                (self.set_tts)(self.tts_minimax);
+                self.notify(
+                    "Simple STT",
+                    if self.tts_minimax { "Voz: MiniMax (nube)" } else { "Voz: local" },
+                );
             }
             Cmd::OpenChat => {
                 if self.cfg.chat_cmd.is_empty() {
@@ -586,10 +634,13 @@ pub fn run_daemon() -> Result<()> {
     );
     let tray = Arc::new(crate::tray_linux::spawn(tx.clone())?);
     let tray2 = tray.clone();
+    let tray3 = tray.clone();
     let set_tray: Box<dyn Fn(TrayState) + Send> =
         Box::new(move |s| tray.set_state(s));
     let set_warm: Box<dyn Fn(bool) + Send> =
         Box::new(move |w| tray2.set_warm(w));
+    let set_tts: Box<dyn Fn(bool) + Send> =
+        Box::new(move |w| tray3.set_tts(w));
     // Widget OSD de etapas (osd.py): vive lo que vive el daemon.
     let mut osd = (!cfg.osd_cmd.is_empty())
         .then(|| {
@@ -601,7 +652,7 @@ pub fn run_daemon() -> Result<()> {
                 .ok()
         })
         .flatten();
-    let daemon = Daemon::new(cfg, tx, set_tray, set_warm)?;
+    let daemon = Daemon::new(cfg, tx, set_tray, set_warm, set_tts)?;
     eprintln!("simple-stt listo. Usa `simple-stt toggle` (Ctrl+Alt+M) para dictar.");
     run_loop(daemon, rx);
     if let Some(c) = osd.as_mut() {
