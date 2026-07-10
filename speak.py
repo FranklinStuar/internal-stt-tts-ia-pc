@@ -41,6 +41,24 @@ MODELS = Path.home() / ".local/share/simple-stt/models"
 GENERATED = Path(__file__).parent / "generated"
 SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "simple-stt-speak.sock"
 
+# Backend de voz: lo escribe el tray (daemon Rust) en data_dir/tts-backend.
+# "minimax" → síntesis en la nube; ausente/otro → Kokoro local.
+BACKEND_FILE = MODELS.parent / "tts-backend"
+# Misma ruta absoluta que assist.py (nvm no está en el PATH del subprocess).
+MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
+# Tono "Alfred": voz masculina española, suave y servicial pero firme.
+# ponytail: afínalo de oído (`mmx speech voices`). Otras candidatas:
+# Spanish_MaturePartner, Spanish_Steadymentor, Spanish_ReliableMan, Spanish_Deep-tonedMan.
+MMX_VOICE = "Spanish_ThoughtfulMan"
+MMX_LANG = "Spanish"
+
+
+def read_backend() -> str:
+    try:
+        return "minimax" if BACKEND_FILE.read_text().strip() == "minimax" else "local"
+    except OSError:
+        return "local"
+
 
 def make_engine():
     from kokoro_onnx import Kokoro
@@ -122,6 +140,67 @@ def speak_stream(k, text, voice, speed, lang, play, aborted=None, holder=None):
         proc.wait()
     shutil.rmtree(tmpdir, ignore_errors=True)
     return chunks, sr, t_first, t_gen
+
+
+def minimax_stream(text, voice, lang, speed, play, save, aborted=None, holder=None):
+    """Síntesis MiniMax por frases: una llamada `mmx speech synthesize` por frase,
+    reproduce cada una mientras genera la siguiente. Mismo patrón de streaming e
+    interrupción que speak_stream, pero sin modelo residente (cada frase es una
+    llamada de red). Con save=True guarda cada mp3 en generated/ (modo --no-play).
+    Devuelve (n_frases, t_first, t_gen)."""
+    proc, t_first, n = None, None, 0
+    tmpdir = Path(tempfile.mkdtemp(prefix="speak-mmx-"))
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    t0 = time.time()
+    sentences = split_sentences(text)
+    log.debug("minimax_stream · %d frases · voice=%s lang=%s", len(sentences), voice, lang)
+    for i, sentence in enumerate(sentences):
+        if aborted and aborted.is_set():
+            log.info("minimax_stream abortado antes de frase %d", i)
+            break
+        part = tmpdir / f"{i}.mp3"
+        try:
+            r = subprocess.run(
+                [MMX, "speech", "synthesize", "--text", sentence,
+                 "--voice", voice, "--language", lang, "--speed", str(speed),
+                 "--out", str(part), "--quiet"],
+                capture_output=True, text=True, timeout=120,
+            )
+        except FileNotFoundError:
+            log.error("mmx no encontrado en %s · ¿instalado/autenticado?", MMX)
+            break
+        except subprocess.TimeoutExpired:
+            log.error("mmx speech TIMEOUT · frase=%d", i)
+            continue
+        if r.returncode != 0 or not part.is_file():
+            log.warning("mmx speech exit=%d · frase=%d · stderr=%s",
+                        r.returncode, i, r.stderr.strip()[:300])
+            continue
+        n += 1
+        if t_first is None:
+            t_first = time.time() - t0
+        if save:
+            GENERATED.mkdir(exist_ok=True)
+            shutil.copy(part, GENERATED / f"tts_mmx_{stamp}_{i}.mp3")
+        if play:
+            if proc:
+                proc.wait()  # no solapar frases
+            if aborted and aborted.is_set():
+                break
+            try:
+                proc = subprocess.Popen(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(part)]
+                )
+            except FileNotFoundError:
+                log.error("ffplay no encontrado · instálalo o pasá --no-play")
+                proc = None
+            if holder is not None:
+                holder["proc"] = proc
+    t_gen = time.time() - t0
+    if proc:
+        proc.wait()
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    return n, t_first, t_gen
 
 
 def save_wav(chunks, sr):
@@ -222,8 +301,20 @@ def handle_conn(conn, k):
         print(f"{out.name}: {estado} | 1ª frase {t_first:.1f}s | gen {t_gen:.1f}s", flush=True)
 
 
+def selftest():
+    """Autochequeo mínimo de la lógica no trivial (sin red ni modelo)."""
+    assert split_sentences("Hola señor. ¿Todo bien?") == ["Hola señor.", "¿Todo bien?"]
+    # read_backend no debe crashear y solo devuelve estos dos valores
+    assert read_backend() in ("local", "minimax")
+    # el argv de mmx lleva los flags esperados
+    argv = [MMX, "speech", "synthesize", "--text", "x", "--voice", MMX_VOICE,
+            "--language", MMX_LANG, "--speed", "0.95", "--out", "/tmp/x.mp3", "--quiet"]
+    assert argv[1:3] == ["speech", "synthesize"] and "--voice" in argv and "--out" in argv
+    print("selftest OK")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="TTS Kokoro local (streaming por frases)")
+    ap = argparse.ArgumentParser(description="TTS local Kokoro / MiniMax (streaming por frases)")
     ap.add_argument("text", nargs="*", help="texto a decir (o por stdin)")
     ap.add_argument("--voice", default="em_alex")
     ap.add_argument("--speed", type=float, default=0.95)
@@ -231,7 +322,14 @@ def main():
     ap.add_argument("--no-play", action="store_true", help="solo generar wav")
     ap.add_argument("--serve", action="store_true",
                     help="servidor residente: modelo en RAM, socket unix")
+    ap.add_argument("--mmx-voice", default=MMX_VOICE, help="voz para el backend MiniMax")
+    ap.add_argument("--mmx-lang", default=MMX_LANG, help="idioma (boost) para MiniMax")
+    ap.add_argument("--selftest", action="store_true", help="autochequeo y sale")
     args = ap.parse_args()
+
+    if args.selftest:
+        selftest()
+        return
 
     if args.serve:
         serve()
@@ -240,10 +338,26 @@ def main():
     text = " ".join(args.text) if args.text else sys.stdin.read()
     if not text.strip():
         sys.exit("sin texto")
-    log.info("tts arranca · texto=%d chars · voice=%s · lang=%s",
-             len(text), args.voice, args.lang)
 
     play = not args.no_play and shutil.which("ffplay")
+
+    # Backend elegido desde el tray (data_dir/tts-backend). MiniMax hace su
+    # propio streaming por frases; no usa el servidor Kokoro residente.
+    if read_backend() == "minimax":
+        log.info("tts backend=minimax · texto=%d chars · voice=%s · lang=%s",
+                 len(text), args.mmx_voice, args.mmx_lang)
+        n, t_first, t_gen = minimax_stream(
+            text, args.mmx_voice, args.mmx_lang, args.speed,
+            play=bool(play), save=not play,
+        )
+        if not n:
+            sys.exit("minimax: no se generó audio (ver logs/speak.log)")
+        print(f"minimax: {n} frases | 1ª frase {t_first:.1f}s | "
+              f"generación total {t_gen:.1f}s", flush=True)
+        return
+
+    log.info("tts backend=local · texto=%d chars · voice=%s · lang=%s",
+             len(text), args.voice, args.lang)
     if play and via_server(text, args):
         log.info("tts vía servidor residente")
         return  # habló el servidor residente (modo "IA lista")

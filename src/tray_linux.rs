@@ -9,6 +9,8 @@ pub struct SttTray {
     state: TrayState,
     /// Modo "IA lista" (modelos precargados) activo.
     warm: bool,
+    /// Backend de voz MiniMax (nube) activo; si no, Kokoro local.
+    tts_minimax: bool,
     tx: Sender<Cmd>,
 }
 
@@ -121,6 +123,15 @@ impl ksni::Tray for SttTray {
                 ..Default::default()
             }
             .into(),
+            CheckmarkItem {
+                label: "🗣 Voz MiniMax (nube)".into(),
+                checked: self.tts_minimax,
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Cmd::TtsBackend(None));
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Salir".into(),
                 activate: Box::new(|t: &mut Self| {
@@ -143,6 +154,10 @@ impl TrayHandle {
     pub fn set_warm(&self, w: bool) {
         let _ = self.0.update(move |t: &mut SttTray| t.warm = w);
     }
+
+    pub fn set_tts(&self, w: bool) {
+        let _ = self.0.update(move |t: &mut SttTray| t.tts_minimax = w);
+    }
 }
 
 pub fn spawn(tx: Sender<Cmd>) -> Result<TrayHandle> {
@@ -150,6 +165,7 @@ pub fn spawn(tx: Sender<Cmd>) -> Result<TrayHandle> {
     let handle = SttTray {
         state: TrayState::Idle,
         warm: false,
+        tts_minimax: false,
         tx,
     }
     .spawn()
