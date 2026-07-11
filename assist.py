@@ -53,7 +53,7 @@ ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO 
 - image: pide CREAR una imagen o dibujo nuevo. prompt = descripción detallada. reply = aviso corto.
 - play: pide reproducir/escuchar algo que ya está en el catálogo. file = ruta exacta del catálogo. reply = aviso corto.
 - open: pide ver/abrir una carpeta conocida o un archivo del catálogo. file = ruta exacta. reply = aviso corto.
-- logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, o pide revisar los registros/logs del último intento. No lleva prompt; el handler lee los logs y explica.
+- logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, pide revisar los registros/logs, o pide MÁS DETALLES de un error del que le acabas de hablar. No lleva prompt; el handler lee los logs y explica.
 - ask: la petición es ambigua y te falta UN dato para proceder (qué deporte, qué estilo, cuál de varios). reply = la pregunta, corta y directa.
 - chat: todo lo demás. reply = la respuesta hablada: máximo cuatro frases, sin markdown, sin listas, sin URLs.
 Si piden reproducir/ver algo que NO está en el catálogo, usa music/image/chat según corresponda.
@@ -530,11 +530,21 @@ def main():
         notify("Simple STT 🩺", "Revisando registros…")
         answer = chat(
             "Eres asistente de voz. El usuario pregunta por qué falló algo. Con estos "
-            "registros (solo contienen avisos y errores), explica en español hablado, "
-            "máximo tres frases, sin markdown ni rutas largas, cuál fue el origen del "
-            "ÚLTIMO fallo y de quién fue (tu petición, la red, o el servicio de IA). "
-            "Si no ves ningún error reciente, dilo claramente.",
-            f"Pregunta: {question}\n\nRegistros:\n{read_logs()}",
+            "registros (solo contienen avisos y errores), diagnostica el ÚLTIMO fallo "
+            "en español hablado, sin markdown ni rutas ni URLs largas.\n"
+            "Reglas:\n"
+            "- Di de quién fue: tu petición, la red, o el servicio de IA. Si el error "
+            "viene de MiniMax o del comando 'mmx' (mensajes tipo 'API error', 'rpc "
+            "timeout', 'mmx exit'), di CLARO que 'fue un error de MiniMax'.\n"
+            "- Por defecto resume en máximo tres frases y, si fue un error de MiniMax, "
+            "TERMINA preguntando: '¿Quieres más detalles del error?'.\n"
+            "- Pero si en la conversación reciente el usuario está pidiendo más "
+            "detalles (dijo 'sí', 'dame detalles', 'el error completo'…), NO vuelvas a "
+            "preguntar: explica en palabras el mensaje de error técnico (código, qué "
+            "tardó, qué servicio), sin leer hostnames ni URLs.\n"
+            "- Si no ves ningún error reciente, dilo claramente.",
+            f"Conversación reciente:\n{hist_text}\n\nPregunta: {question}\n\n"
+            f"Registros:\n{read_logs()}",
             max_tokens=SPOKEN_MAX_TOKENS)
         remember(history, "asistente", answer or "No pude leer los registros.")
         log_entry(action="chat", question=question, reply=answer)
