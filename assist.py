@@ -46,13 +46,14 @@ _DIM_RE = re.compile(r"(\d{3,4})\s*[xX×]\s*(\d{3,4})")
 _WIDTH_RE = re.compile(r"(\d{3,4})\s*(?:px|p[ií]xeles|pixeles)", re.I)
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
-{"action":"chat|search|research|music|image|play|open|ask","prompt":"...","file":"...","format":"...","reply":"..."}
+{"action":"chat|search|research|music|image|play|open|logs|ask","prompt":"...","file":"...","format":"...","reply":"..."}
 - search: dato rápido y puntual (clima, hora, un precio, una noticia). prompt = consulta de búsqueda. Se responde hablando en pocas frases.
 - research: pide INVESTIGAR a fondo, un informe, un análisis, comparar opciones, o "investiga/averigua en detalle sobre X". prompt = tema a investigar. reply = aviso corto de que vas a investigar y tarda un momento. format = "web" si pide el resultado "en web"/"como página"/"en html"; si no, "pdf". A diferencia de search, hace varias búsquedas y genera un informe visual (PDF + HTML con gráficas y diagramas).
 - music: pide CREAR una canción o música nueva. prompt = descripción del estilo. reply = aviso corto de que empiezas a generarla y que tardará un par de minutos.
 - image: pide CREAR una imagen o dibujo nuevo. prompt = descripción detallada. reply = aviso corto.
 - play: pide reproducir/escuchar algo que ya está en el catálogo. file = ruta exacta del catálogo. reply = aviso corto.
 - open: pide ver/abrir una carpeta conocida o un archivo del catálogo. file = ruta exacta. reply = aviso corto.
+- logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, o pide revisar los registros/logs del último intento. No lleva prompt; el handler lee los logs y explica.
 - ask: la petición es ambigua y te falta UN dato para proceder (qué deporte, qué estilo, cuál de varios). reply = la pregunta, corta y directa.
 - chat: todo lo demás. reply = la respuesta hablada: máximo cuatro frases, sin markdown, sin listas, sin URLs.
 Si piden reproducir/ver algo que NO está en el catálogo, usa music/image/chat según corresponda.
@@ -125,6 +126,27 @@ def chat(system, message, model=FAST_MODEL, max_tokens=None):
     if max_tokens:
         args += ["--max-tokens", str(max_tokens)]
     return mmx(*args)
+
+
+def read_logs(max_chars=3500):
+    """Cola de los logs para diagnosticar fallos. Solo guardan WARNING/ERROR, así
+    que todo es señal. Log más reciente primero; corta cada uno y respeta el tope."""
+    logs = sorted((HERE / "logs").glob("*.log"),
+                  key=lambda f: f.stat().st_mtime, reverse=True)
+    out, used = [], 0
+    for f in logs:
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not txt:
+            continue
+        block = f"=== {f.name} ===\n{txt[-1500:]}"[: max_chars - used]
+        out.append(block)
+        used += len(block)
+        if used >= max_chars:
+            break
+    return "\n\n".join(out) or "(logs vacíos)"
 
 
 _MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
@@ -504,6 +526,19 @@ def main():
                       refined[:300], out)
             speak("Falló la generación de la imagen.")
             remember(history, "asistente", f"Falló la imagen ({prompt}): no se creó el archivo")
+    elif action == "logs":
+        notify("Simple STT 🩺", "Revisando registros…")
+        answer = chat(
+            "Eres asistente de voz. El usuario pregunta por qué falló algo. Con estos "
+            "registros (solo contienen avisos y errores), explica en español hablado, "
+            "máximo tres frases, sin markdown ni rutas largas, cuál fue el origen del "
+            "ÚLTIMO fallo y de quién fue (tu petición, la red, o el servicio de IA). "
+            "Si no ves ningún error reciente, dilo claramente.",
+            f"Pregunta: {question}\n\nRegistros:\n{read_logs()}",
+            max_tokens=SPOKEN_MAX_TOKENS)
+        remember(history, "asistente", answer or "No pude leer los registros.")
+        log_entry(action="chat", question=question, reply=answer)
+        speak(answer or "No encontré nada en los registros.")
     elif action == "play":
         f = Path(file)
         if f.is_file():
