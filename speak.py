@@ -46,11 +46,12 @@ SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "simple-stt-speak.soc
 BACKEND_FILE = MODELS.parent / "tts-backend"
 # Misma ruta absoluta que assist.py (nvm no está en el PATH del subprocess).
 MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
-# Tono "Alfred": voz masculina española, suave y servicial pero firme.
+# Voz femenina joven, alegre y cercana, para invitar a seguir conversando.
 # ponytail: afínalo de oído (`mmx speech voices`). Otras candidatas:
-# Spanish_MaturePartner, Spanish_Steadymentor, Spanish_ReliableMan, Spanish_Deep-tonedMan.
-MMX_VOICE = "Spanish_ThoughtfulMan"
+# Spanish_ChattyGirl, Spanish_Kind-heartedGirl, Spanish_WhimsicalGirl.
+MMX_VOICE = "Spanish_CompellingGirl"
 MMX_LANG = "Spanish"
+MMX_SPEED = 1.1  # voz minimax un pelín más ágil (el default 0.95 se sentía lento)
 
 
 def read_backend() -> str:
@@ -347,7 +348,7 @@ def main():
         log.info("tts backend=minimax · texto=%d chars · voice=%s · lang=%s",
                  len(text), args.mmx_voice, args.mmx_lang)
         n, t_first, t_gen = minimax_stream(
-            text, args.mmx_voice, args.mmx_lang, args.speed,
+            text, args.mmx_voice, args.mmx_lang, MMX_SPEED,
             play=bool(play), save=not play,
         )
         if not n:

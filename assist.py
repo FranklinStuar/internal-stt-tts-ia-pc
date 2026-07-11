@@ -37,7 +37,7 @@ HISTORY_TTL = 300  # 5 min sin hablar → conversación nueva (la vieja, al hist
 MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
 SPEAK = str(HERE / "speak.py")
 # rápido sin thinking para conversar; el profundo solo refina prompts creativos
-FAST_MODEL = "MiniMax-M2.7-highspeed"
+FAST_MODEL = "MiniMax-M3"
 DEEP_MODEL = "MiniMax-M3"
 
 # detectar "1920x1080" / "1920×1080" en el prompt → se pasa a mmx como --width/--height
@@ -46,13 +46,14 @@ _DIM_RE = re.compile(r"(\d{3,4})\s*[xX×]\s*(\d{3,4})")
 _WIDTH_RE = re.compile(r"(\d{3,4})\s*(?:px|p[ií]xeles|pixeles)", re.I)
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
-{"action":"chat|search|research|music|image|play|open|ask","prompt":"...","file":"...","format":"...","reply":"..."}
+{"action":"chat|search|research|music|image|play|open|logs|ask","prompt":"...","file":"...","format":"...","reply":"..."}
 - search: dato rápido y puntual (clima, hora, un precio, una noticia). prompt = consulta de búsqueda. Se responde hablando en pocas frases.
 - research: pide INVESTIGAR a fondo, un informe, un análisis, comparar opciones, o "investiga/averigua en detalle sobre X". prompt = tema a investigar. reply = aviso corto de que vas a investigar y tarda un momento. format = "web" si pide el resultado "en web"/"como página"/"en html"; si no, "pdf". A diferencia de search, hace varias búsquedas y genera un informe visual (PDF + HTML con gráficas y diagramas).
 - music: pide CREAR una canción o música nueva. prompt = descripción del estilo. reply = aviso corto de que empiezas a generarla y que tardará un par de minutos.
 - image: pide CREAR una imagen o dibujo nuevo. prompt = descripción detallada. reply = aviso corto.
 - play: pide reproducir/escuchar algo que ya está en el catálogo. file = ruta exacta del catálogo. reply = aviso corto.
 - open: pide ver/abrir una carpeta conocida o un archivo del catálogo. file = ruta exacta. reply = aviso corto.
+- logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, pide revisar los registros/logs, o pide MÁS DETALLES de un error del que le acabas de hablar. No lleva prompt; el handler lee los logs y explica.
 - ask: la petición es ambigua y te falta UN dato para proceder (qué deporte, qué estilo, cuál de varios). reply = la pregunta, corta y directa.
 - chat: todo lo demás. reply = la respuesta hablada: máximo cuatro frases, sin markdown, sin listas, sin URLs.
 Si piden reproducir/ver algo que NO está en el catálogo, usa music/image/chat según corresponda.
@@ -113,9 +114,39 @@ def mmx(*args, timeout=300):
     return r.stdout.strip()
 
 
-def chat(system, message, model=FAST_MODEL):
-    return mmx("text", "chat", "--model", model, "--system", system,
-               "--message", message)
+# Tope de tokens para respuestas HABLADAS: acota el tiempo de generación (mmx no
+# streamea en pipe, así que speak() no arranca hasta terminar el LLM). ~4-5 frases.
+# ponytail: cap duro porque el "máximo cuatro frases" del prompt M3 lo ignora a veces.
+SPOKEN_MAX_TOKENS = 260
+
+
+def chat(system, message, model=FAST_MODEL, max_tokens=None):
+    args = ["text", "chat", "--model", model, "--system", system,
+            "--message", message]
+    if max_tokens:
+        args += ["--max-tokens", str(max_tokens)]
+    return mmx(*args)
+
+
+def read_logs(max_chars=3500):
+    """Cola de los logs para diagnosticar fallos. Solo guardan WARNING/ERROR, así
+    que todo es señal. Log más reciente primero; corta cada uno y respeta el tope."""
+    logs = sorted((HERE / "logs").glob("*.log"),
+                  key=lambda f: f.stat().st_mtime, reverse=True)
+    out, used = [], 0
+    for f in logs:
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not txt:
+            continue
+        block = f"=== {f.name} ===\n{txt[-1500:]}"[: max_chars - used]
+        out.append(block)
+        used += len(block)
+        if used >= max_chars:
+            break
+    return "\n\n".join(out) or "(logs vacíos)"
 
 
 _MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
@@ -350,7 +381,7 @@ def main():
               .replace("{history}", hist_text))
     # el turno del usuario se guarda ya: sobrevive aunque interrumpan lo demás
     remember(history, "usuario", question)
-    raw = chat(system, question)
+    raw = chat(system, question, max_tokens=SPOKEN_MAX_TOKENS)
     m = re.search(r"\{.*\}", raw, re.S)
     try:
         r = json.loads(m.group(0)) if m else {}
@@ -375,6 +406,7 @@ def main():
             "sin listas, sin URLs. Prioriza lo más reciente y descarta datos que "
             "contradigan la fecha de hoy. Empieza con 'Según la web,'.",
             f"Hoy es {hoy_es(con_hora=True)}.\n{question}\n\nResultados: {results}",
+            max_tokens=SPOKEN_MAX_TOKENS,
         )
         # primero al historial: la ventana de conversación lo muestra antes
         # de que empiece el audio (da tiempo a detener si no interesa)
@@ -410,7 +442,8 @@ def main():
                 "Resume en máximo tres frases cortas, español hablado, sin markdown "
                 "ni listas ni URLs, qué encontraste. Empieza con 'Según mi investigación,'.",
                 json.dumps({"title": data.get("title"), "summary": data.get("summary"),
-                            "conclusion": data.get("conclusion")}, ensure_ascii=False))
+                            "conclusion": data.get("conclusion")}, ensure_ascii=False),
+                max_tokens=SPOKEN_MAX_TOKENS)
             remember(history, "asistente", spoken or f"Informe en {target.name}")
             log_entry(action="research", question=question, prompt=prompt,
                       file=str(pdf_path or html_path), html=str(html_path))
@@ -493,6 +526,29 @@ def main():
                       refined[:300], out)
             speak("Falló la generación de la imagen.")
             remember(history, "asistente", f"Falló la imagen ({prompt}): no se creó el archivo")
+    elif action == "logs":
+        notify("Simple STT 🩺", "Revisando registros…")
+        answer = chat(
+            "Eres asistente de voz. El usuario pregunta por qué falló algo. Con estos "
+            "registros (solo contienen avisos y errores), diagnostica el ÚLTIMO fallo "
+            "en español hablado, sin markdown ni rutas ni URLs largas.\n"
+            "Reglas:\n"
+            "- Di de quién fue: tu petición, la red, o el servicio de IA. Si el error "
+            "viene de MiniMax o del comando 'mmx' (mensajes tipo 'API error', 'rpc "
+            "timeout', 'mmx exit'), di CLARO que 'fue un error de MiniMax'.\n"
+            "- Por defecto resume en máximo tres frases y, si fue un error de MiniMax, "
+            "TERMINA preguntando: '¿Quieres más detalles del error?'.\n"
+            "- Pero si en la conversación reciente el usuario está pidiendo más "
+            "detalles (dijo 'sí', 'dame detalles', 'el error completo'…), NO vuelvas a "
+            "preguntar: explica en palabras el mensaje de error técnico (código, qué "
+            "tardó, qué servicio), sin leer hostnames ni URLs.\n"
+            "- Si no ves ningún error reciente, dilo claramente.",
+            f"Conversación reciente:\n{hist_text}\n\nPregunta: {question}\n\n"
+            f"Registros:\n{read_logs()}",
+            max_tokens=SPOKEN_MAX_TOKENS)
+        remember(history, "asistente", answer or "No pude leer los registros.")
+        log_entry(action="chat", question=question, reply=answer)
+        speak(answer or "No encontré nada en los registros.")
     elif action == "play":
         f = Path(file)
         if f.is_file():
