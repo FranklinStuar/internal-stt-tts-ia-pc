@@ -37,7 +37,7 @@ HISTORY_TTL = 300  # 5 min sin hablar → conversación nueva (la vieja, al hist
 MMX = str(Path.home() / ".nvm/versions/node/v22.19.0/bin/mmx")
 SPEAK = str(HERE / "speak.py")
 # rápido sin thinking para conversar; el profundo solo refina prompts creativos
-FAST_MODEL = "MiniMax-M2.7-highspeed"
+FAST_MODEL = "MiniMax-M3"
 DEEP_MODEL = "MiniMax-M3"
 
 # detectar "1920x1080" / "1920×1080" en el prompt → se pasa a mmx como --width/--height
@@ -113,9 +113,18 @@ def mmx(*args, timeout=300):
     return r.stdout.strip()
 
 
-def chat(system, message, model=FAST_MODEL):
-    return mmx("text", "chat", "--model", model, "--system", system,
-               "--message", message)
+# Tope de tokens para respuestas HABLADAS: acota el tiempo de generación (mmx no
+# streamea en pipe, así que speak() no arranca hasta terminar el LLM). ~4-5 frases.
+# ponytail: cap duro porque el "máximo cuatro frases" del prompt M3 lo ignora a veces.
+SPOKEN_MAX_TOKENS = 260
+
+
+def chat(system, message, model=FAST_MODEL, max_tokens=None):
+    args = ["text", "chat", "--model", model, "--system", system,
+            "--message", message]
+    if max_tokens:
+        args += ["--max-tokens", str(max_tokens)]
+    return mmx(*args)
 
 
 _MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
@@ -350,7 +359,7 @@ def main():
               .replace("{history}", hist_text))
     # el turno del usuario se guarda ya: sobrevive aunque interrumpan lo demás
     remember(history, "usuario", question)
-    raw = chat(system, question)
+    raw = chat(system, question, max_tokens=SPOKEN_MAX_TOKENS)
     m = re.search(r"\{.*\}", raw, re.S)
     try:
         r = json.loads(m.group(0)) if m else {}
@@ -375,6 +384,7 @@ def main():
             "sin listas, sin URLs. Prioriza lo más reciente y descarta datos que "
             "contradigan la fecha de hoy. Empieza con 'Según la web,'.",
             f"Hoy es {hoy_es(con_hora=True)}.\n{question}\n\nResultados: {results}",
+            max_tokens=SPOKEN_MAX_TOKENS,
         )
         # primero al historial: la ventana de conversación lo muestra antes
         # de que empiece el audio (da tiempo a detener si no interesa)
@@ -410,7 +420,8 @@ def main():
                 "Resume en máximo tres frases cortas, español hablado, sin markdown "
                 "ni listas ni URLs, qué encontraste. Empieza con 'Según mi investigación,'.",
                 json.dumps({"title": data.get("title"), "summary": data.get("summary"),
-                            "conclusion": data.get("conclusion")}, ensure_ascii=False))
+                            "conclusion": data.get("conclusion")}, ensure_ascii=False),
+                max_tokens=SPOKEN_MAX_TOKENS)
             remember(history, "asistente", spoken or f"Informe en {target.name}")
             log_entry(action="research", question=question, prompt=prompt,
                       file=str(pdf_path or html_path), html=str(html_path))
