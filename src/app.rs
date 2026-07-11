@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,10 @@ pub enum Cmd {
     AutoStop(u64),
     /// Transcripción terminada en el hilo de trabajo.
     Done(u64, Result<String>),
+    /// Dictado por chunks: una frase lista para inyectar (sigue grabando).
+    Chunk(u64, String),
+    /// Dictado por chunks: fin del dictado. bool = hubo habla.
+    StreamEnd(u64, bool),
     /// Inyección de texto terminada (método usado o error).
     Injected(Result<&'static str>),
     /// Diagnóstico: inyecta el texto dado y responde con el método usado.
@@ -66,6 +71,8 @@ pub struct Daemon {
     /// pgid del pipeline del asistente mientras habla (para interrumpirlo).
     speaking: Arc<std::sync::Mutex<Option<i32>>>,
     generation: u64,
+    /// Control del hilo de dictado por chunks (RUN/FINISH/CANCEL). Some = activo.
+    stream_ctl: Option<Arc<AtomicU8>>,
     /// Modo "IA lista": modelos precargados para respuesta inmediata.
     warm: bool,
     /// Servidor TTS residente (speak.py --serve) mientras warm está activo.
@@ -124,6 +131,7 @@ impl Daemon {
             assist: false,
             speaking: Arc::new(std::sync::Mutex::new(None)),
             generation: 0,
+            stream_ctl: None,
             warm: false,
             speak_server: None,
             tts_minimax,
@@ -266,6 +274,9 @@ impl Daemon {
                     // SAFETY: señala al grupo de procesos del pipeline.
                     unsafe { libc_kill(-pgid, 15) };
                 }
+                if let Some(ctl) = self.stream_ctl.take() {
+                    ctl.store(CTL_CANCEL, Ordering::SeqCst);
+                }
                 if matches!(self.state, State::Recording) {
                     self.recorder.cancel();
                 }
@@ -278,6 +289,9 @@ impl Daemon {
             }
             Cmd::Cancel => {
                 if matches!(self.state, State::Recording) {
+                    if let Some(ctl) = self.stream_ctl.take() {
+                        ctl.store(CTL_CANCEL, Ordering::SeqCst);
+                    }
                     self.generation += 1;
                     self.recorder.cancel();
                     self.state = State::Idle;
@@ -323,6 +337,24 @@ impl Daemon {
                         (self.set_tray)(TrayState::Idle);
                         eprintln!("error de transcripción: {e:#}");
                         self.notify_stage("Simple STT — error", &format!("{e:#}"), 5000);
+                    }
+                }
+            }
+            Cmd::Chunk(generation, text) => {
+                if generation == self.generation && !text.is_empty() {
+                    self.broadcast(&text);
+                    // Espacio de separación entre frases del dictado.
+                    self.deliver(&format!("{text} "));
+                }
+            }
+            Cmd::StreamEnd(generation, spoke) => {
+                if generation == self.generation {
+                    self.state = State::Idle;
+                    (self.set_tray)(TrayState::Idle);
+                    if spoke {
+                        self.notify_stage("Simple STT ✍️", "Dictado listo", 2000);
+                    } else {
+                        self.notify_stage("Simple STT", "No se detectó habla", 2500);
                     }
                 }
             }
@@ -454,9 +486,29 @@ impl Daemon {
             std::thread::sleep(Duration::from_secs(max));
             let _ = tx.send(Cmd::AutoStop(generation));
         });
+        // Dictado: transcribe por chunks mientras hablas (el asistente va batch).
+        if !self.assist {
+            let ctl = Arc::new(AtomicU8::new(CTL_RUN));
+            self.stream_ctl = Some(ctl.clone());
+            let engine = self.engine.clone().expect("engine cargado al grabar");
+            let recorder = self.recorder.clone();
+            let tx = self.tx.clone();
+            std::thread::Builder::new()
+                .name("stream".into())
+                .spawn(move || stream_worker(engine, recorder, ctl, generation, tx))
+                .ok();
+        }
     }
 
     fn finish_recording(&mut self) {
+        // Dictado por chunks: el hilo suelta la cola pendiente y avisa con StreamEnd.
+        if let Some(ctl) = self.stream_ctl.take() {
+            ctl.store(CTL_FINISH, Ordering::SeqCst);
+            self.state = State::Busy;
+            (self.set_tray)(TrayState::Busy);
+            self.notify_stage("Simple STT ⏳", "Transcribiendo la cola…", 30_000);
+            return;
+        }
         let samples = match self.recorder.stop() {
             Ok(s) => s,
             Err(e) => {
@@ -589,6 +641,59 @@ const STAGE_ID: u32 = 43121;
 /// Marcador: el watchdog de `deliver` copió al portapapeles porque el hilo
 /// inyector no respondió (enigo colgado); hay que recrear el inyector.
 const INJECTOR_STUCK: &str = "inyector colgado → portapapeles";
+
+// Estados del control del hilo de dictado por chunks.
+const CTL_RUN: u8 = 0;
+const CTL_FINISH: u8 = 1;
+const CTL_CANCEL: u8 = 2;
+
+/// Hilo de dictado por chunks: mientras grabas, corta el audio por pausas y
+/// transcribe cada frase (Cmd::Chunk) para inyectarla ya. Al recibir FINISH
+/// suelta la cola pendiente; al recibir CANCEL descarta y sale (main cierra el
+/// mic). whisper corre secuencial aquí, sin concurrencia.
+fn stream_worker(
+    engine: Arc<stt::Engine>,
+    recorder: Recorder,
+    ctl: Arc<AtomicU8>,
+    generation: u64,
+    tx: Sender<Cmd>,
+) {
+    let mut pending: Vec<f32> = Vec::new();
+    let mut spoke = false;
+    loop {
+        let mode = ctl.load(Ordering::SeqCst);
+        if mode == CTL_CANCEL {
+            return; // main ya canceló el recorder
+        }
+        pending.extend(recorder.take());
+        while let Some(cut) = stt::next_segment(&pending) {
+            let seg: Vec<f32> = pending.drain(..cut).collect();
+            if let Ok(t) = engine.transcribe(&seg) {
+                if !t.is_empty() {
+                    spoke = true;
+                    let _ = tx.send(Cmd::Chunk(generation, t));
+                }
+            }
+        }
+        // Pausa larga: no dejes que el silencio infle el buffer sin fin.
+        if pending.len() > 16_000 && stt::is_silent(&pending) {
+            pending.clear();
+        }
+        if mode == CTL_FINISH {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // Cola final: cierra el mic y transcribe lo que quede.
+    pending.extend(recorder.stop().unwrap_or_default());
+    if let Ok(t) = engine.transcribe(&pending) {
+        if !t.is_empty() {
+            spoke = true;
+            let _ = tx.send(Cmd::Chunk(generation, t));
+        }
+    }
+    let _ = tx.send(Cmd::StreamEnd(generation, spoke));
+}
 
 /// Escribe una línea "ms|título|cuerpo" en el FIFO del widget OSD (osd.py).
 /// Apertura no bloqueante: sin lector (OSD apagado) falla con ENXIO y se ignora.

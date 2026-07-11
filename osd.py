@@ -10,6 +10,7 @@ Lee líneas "ms|título|cuerpo" del FIFO $XDG_RUNTIME_DIR/simple-stt-osd.fifo
 GTK3 sobre XWayland (GDK_BACKEND=x11): en KDE Wayland una ventana nativa no
 puede posicionarse ni quedar siempre encima sin layer-shell; por X11 sí.
 """
+import fcntl
 import os
 import sys
 import threading
@@ -127,6 +128,18 @@ def reader(osd):
 
 
 def main():
+    # Instancia única: si el daemon se reinició sin matar al OSD viejo, dos
+    # lectores se repartirían los mensajes del FIFO y el mensaje de cierre no
+    # llegaría a la ventana con un mensaje pegajoso → overlay que no se oculta.
+    # El lock (fd vivo mientras corra el proceso) deja pasar solo a uno.
+    lock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "simple-stt-osd.lock")
+    lock_fd = open(lock_path, "w")  # noqa: SIM115 — vive todo el proceso a propósito
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.info("ya hay un OSD corriendo; salgo")
+        sys.exit(0)
+
     if not os.path.exists(FIFO):
         try:
             os.mkfifo(FIFO, 0o600)

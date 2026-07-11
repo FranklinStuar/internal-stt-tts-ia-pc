@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use enigo::{Enigo, Keyboard, Settings};
+use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
@@ -121,7 +121,7 @@ fn via_enigo(enigo: &mut Option<Enigo>, text: &str) -> Result<()> {
         *enigo = Some(new_enigo()?);
     }
     let con = enigo.as_mut().expect("recién creado");
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| con.text(text)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| type_paced(con, text)));
     let result = match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(anyhow!("enigo.text: {e}")),
@@ -132,6 +132,23 @@ fn via_enigo(enigo: &mut Option<Enigo>, text: &str) -> Result<()> {
         *enigo = None;
     }
     result
+}
+
+/// Teclea carácter a carácter con una pausa tras cada no-ASCII. En libei los
+/// acentuados y la ñ se componen con tecla muerta (deadacute + vocal); enigo
+/// dispara los caracteres sin pausa, así que el compositor aún compone el
+/// acento cuando ya llegó la letra siguiente y el acento cae fuera de lugar.
+/// La pausa deja que termine la composición antes del próximo carácter.
+/// ponytail: ACCENT_DELAY_MS es la perilla; súbela si aún se descoloca.
+fn type_paced(con: &mut Enigo, text: &str) -> enigo::InputResult<()> {
+    const ACCENT_DELAY_MS: u64 = 30;
+    for c in text.chars() {
+        con.key(Key::Unicode(c), Direction::Click)?;
+        if !c.is_ascii() {
+            std::thread::sleep(std::time::Duration::from_millis(ACCENT_DELAY_MS));
+        }
+    }
+    Ok(())
 }
 
 fn via_cmd_stdin(bin: &str, args: &[&str], text: &str) -> Result<()> {

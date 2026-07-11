@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -117,11 +118,27 @@ def chat(system, message, model=FAST_MODEL):
                "--message", message)
 
 
+_MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+          "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+
+
+def hoy_es(con_hora=False):
+    """Fecha de hoy en español, sin depender del locale del sistema.
+    con_hora=True añade la hora local (para datos en vivo: clima, marcadores)."""
+    n = datetime.now()
+    fecha = f"{n.day} de {_MESES[n.month - 1]} de {n.year}"
+    return f"{fecha}, {n:%H:%M}" if con_hora else fecha
+
+
 def _subqueries(question):
     """M3 parte la pregunta en 2-4 búsquedas web concretas. Fallback: [question]."""
+    today = hoy_es(con_hora=True)
     raw = chat(
         "Divide esta pregunta de investigación en 2 a 4 búsquedas web concretas y "
-        "complementarias. Devuelve SOLO un array JSON de strings, sin markdown.",
+        "complementarias. Devuelve SOLO un array JSON de strings, sin markdown.\n"
+        f"Hoy es {today}. Si la pregunta depende del tiempo (resultados, precios, "
+        "noticias, eventos, 'hoy', 'último', 'reciente'), incluye el mes y año actuales "
+        "en las búsquedas para forzar información fresca.",
         question, model=DEEP_MODEL)
     m = re.search(r"\[.*\]", raw, re.S)
     try:
@@ -148,14 +165,20 @@ REPORT_SYS = (
     "Texto de cierre.\n\n"
     "Fuentes: fuente1, fuente2\n\n"
     "Cita datos concretos de los resultados, no inventes. Solo el bloque chart "
-    "es JSON; todo lo demás es texto normal."
+    "es JSON; todo lo demás es texto normal.\n"
+    "Usa SOLO la información de los resultados, nunca tu memoria: si un dato "
+    "contradice la fecha de hoy o parece viejo, descártalo o avísalo. Prioriza "
+    "lo más reciente (mira el campo 'date' de cada resultado) e indica la fecha "
+    "de los datos clave. No des por hecho ningún año: usa el de los resultados."
 )
 
 
 def _build_report_data(question, dossier):
     """M3 sintetiza el dossier en markdown; report.parse_report lo estructura.
     Robusto: la prosa nunca se parsea como JSON."""
-    raw = chat(REPORT_SYS, f"Pregunta: {question}\n\nResultados:\n" + "\n\n".join(dossier),
+    today = hoy_es()
+    raw = chat(REPORT_SYS,
+               f"Hoy es {today}.\nPregunta: {question}\n\nResultados:\n" + "\n\n".join(dossier),
                model=DEEP_MODEL)
     data = report.parse_report(raw, fallback_title=question[:80])
     if not data.get("sections"):
@@ -347,10 +370,11 @@ def main():
         if not results:
             log.error("search sin resultados · prompt=%r", prompt)
         answer = chat(
-            "Asistente de voz. Responde en español usando estos resultados de búsqueda: "
-            "máximo cuatro frases habladas, sin markdown, sin listas, sin URLs. "
-            "Empieza con 'Según la web,'.",
-            f"{question}\n\nResultados: {results}",
+            "Asistente de voz. Responde en español usando SOLO estos resultados de "
+            "búsqueda, nunca tu memoria: máximo cuatro frases habladas, sin markdown, "
+            "sin listas, sin URLs. Prioriza lo más reciente y descarta datos que "
+            "contradigan la fecha de hoy. Empieza con 'Según la web,'.",
+            f"Hoy es {hoy_es(con_hora=True)}.\n{question}\n\nResultados: {results}",
         )
         # primero al historial: la ventana de conversación lo muestra antes
         # de que empiece el audio (da tiempo a detener si no interesa)
@@ -364,11 +388,15 @@ def main():
         speak(reply or "Investigando, dame un momento.")
         subqs = _subqueries(prompt)
         log.info("research · format=%s · subconsultas=%s", fmt, subqs)
+        # búsquedas en paralelo: ~1.7s cada una, en serie sumaban 5-7s
+        def _buscar(q):
+            return q, mmx("search", "query", "--q", q, "--output", "json")[:3000]
+
         dossier = []
-        for q in subqs:
-            res = mmx("search", "query", "--q", q, "--output", "json")[:3000]
-            if res:
-                dossier.append(f"### {q}\n{res}")
+        with ThreadPoolExecutor(max_workers=len(subqs)) as pool:
+            for q, res in pool.map(_buscar, subqs):
+                if res:
+                    dossier.append(f"### {q}\n{res}")
         if not dossier:
             log.error("research sin resultados · prompt=%r", prompt)
             speak("No encontré información para investigar eso.")
