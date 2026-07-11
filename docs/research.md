@@ -46,7 +46,7 @@ y fuentes. Dentro de las secciones, M3 decide cuándo incluir:
 
 ```
 pregunta ─▶ _subqueries (M3)          descompone en 2–4 búsquedas
-        ─▶ mmx search query × N       dossier de resultados web
+        ─▶ mmx search query × N       dossier (las N búsquedas EN PARALELO)
         ─▶ REPORT_SYS (M3)            informe en MARKDOWN con bloques
         ─▶ report.parse_report        markdown → dict estructurado
         ─▶ report.build_html          plantilla + libs inline → HTML
@@ -70,6 +70,14 @@ una sola sección con el texto crudo.
 
 ## Detalles técnicos
 
+- **Conciencia de fecha:** `hoy_es()` calcula la fecha de hoy en español sin
+  depender del locale y la inyecta en `_subqueries`, `_build_report_data`, la
+  respuesta rápida de `search` y `REPORT_SYS`. Los prompts exigen usar SOLO los
+  resultados web (no la memoria del modelo), priorizar lo reciente y mirar el
+  campo `date`; antes el LLM devolvía años/datos viejos.
+- **Búsquedas en paralelo:** las 2–4 subconsultas corren con
+  `ThreadPoolExecutor` (~1.7 s total en vez de 5–7 s en serie); se preserva el
+  orden. (`search` hace una sola consulta, no aplica.)
 - **Chrome vía Flatpak** (`com.google.Chrome`). mmx **no** genera PDF; solo
   renderiza Chrome. Su `/tmp` está aislado, por eso `render_pdf` lo lanza con
   `--filesystem=<dir de salida>` y rutas absolutas.

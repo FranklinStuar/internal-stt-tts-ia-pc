@@ -16,8 +16,10 @@ el cursor cuando invocas el atajo.
 
 1. Deja el cursor donde quieras insertar el texto.
 2. Pulsa **Ctrl+Alt+M** (Linux) o **Cmd+Alt+M** (mac): empieza a grabar (icono rojo).
-3. Habla.
-4. Pulsa el atajo otra vez: transcribe y escribe el texto en el sitio del foco.
+3. Habla: cada frase se **escribe al vuelo** en cuanto haces una pausa (dictado
+   por chunks, casi en tiempo real — no esperas al final).
+4. Pulsa el atajo otra vez: transcribe la cola pendiente y termina. La espera
+   final es mínima porque casi todo ya se escribió mientras hablabas.
 
 El mismo binario es daemon y cliente:
 
@@ -163,6 +165,19 @@ Prueba en orden: enigo (protocolo virtual-keyboard de Wayland → libei/portal
 RemoteDesktop → XWayland), luego `wtype`/`ydotool` si están instalados, y como
 último recurso deja el texto en el portapapeles y avisa para pegar con Ctrl+V.
 El orden es configurable (`injection`).
+
+## Calidad de transcripción
+
+- **Dictado por chunks (VAD):** el audio se corta por silencios y cada frase se
+  transcribe mientras sigues hablando, así la escritura empieza casi al instante
+  en vez de esperar al final. Solo para dictado; el asistente sigue en batch
+  (necesita la pregunta completa). Detalles: [docs/streaming-stt-plan.md](docs/streaming-stt-plan.md).
+- **Filtro de alucinaciones:** sobre silencio whisper inventa frases fijas
+  ("¡Suscríbete!", créditos de Amara.org, etc.). Una denylist en `clean()`
+  descarta el segmento que las contiene.
+- **Acentos correctos al teclear:** en libei las vocales acentuadas y la ñ se
+  componen con tecla muerta; se teclea carácter a carácter con 30 ms de pausa
+  tras cada no-ASCII para que el compositor no deje el acento fuera de lugar.
 
 ## Eficiencia
 

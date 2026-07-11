@@ -31,7 +31,8 @@ Todo converge en un único canal `mpsc::Sender<Cmd>`: cada subsistema corre en s
 | `ipc` | `ipc::spawn_listener` | Acepta conexiones del socket unix y traduce líneas de texto a `Cmd`. |
 | `hotkey` | `hotkey_linux::spawn` | Bloquea escuchando la señal DBus `globalShortcutPressed` de KGlobalAccel; cada pulsación envía `Cmd::Toggle`. |
 | tray | `tray_linux::spawn` (ksni interno) | Sirve el protocolo StatusNotifierItem; clics y menú envían `Cmd`. |
-| `whisper` | `Daemon::finish_recording` | Uno por transcripción: ejecuta `engine.transcribe(...)` y envía `Cmd::Done(generation, resultado)`. |
+| `whisper` | `Daemon::finish_recording` | Uno por transcripción batch (asistente): ejecuta `engine.transcribe(...)` y envía `Cmd::Done(generation, resultado)`. |
+| `stream_worker` | `Daemon::start_recording` (solo dictado) | Captura → segmenta por VAD → transcribe → envía `Cmd::Chunk` por frase; al FINISH suelta la cola y manda `Cmd::StreamEnd`. |
 | timer de autostop | `Daemon::start_recording` | Uno por grabación: duerme `max_seconds` y envía `Cmd::AutoStop(generation)`. |
 | esperadores de inyección | `Daemon::deliver` / `Cmd::SelfTest` | Hilos cortos que esperan la respuesta del inyector sin bloquear el bucle principal. |
 
@@ -47,6 +48,8 @@ pub enum Cmd {
     Status(UnixStream),            // responde idle|recording|transcribing por el stream
     AutoStop(u64),                 // tope de grabación (con generación)
     Done(u64, Result<String>),     // transcripción terminada en el hilo whisper
+    Chunk(u64, String),            // dictado por chunks: una frase lista, sigue grabando
+    StreamEnd(u64, bool),          // dictado por chunks: fin del dictado (bool = hubo habla)
     Injected(Result<&'static str>),// inyección terminada (método usado o error)
     SelfTest(UnixStream),          // inyecta un espacio y responde el método usado
     Watch(UnixStream),             // suscriptor persistente (ventana de pruebas)
@@ -77,7 +80,10 @@ El progreso se muestra en una única notificación que se va reemplazando (id
 fijo `STAGE_ID = 43121`, compartido con el `notify-send -r` de assist.py) y en
 el widget OSD (`osd.py`, GTK3): `notify_stage` escribe `ms|título|cuerpo` en el
 FIFO `$XDG_RUNTIME_DIR/simple-stt-osd.fifo` con apertura no bloqueante (sin
-lector se ignora). El daemon lanza `osd_cmd` al arrancar y lo mata al salir.
+lector se ignora). El daemon lanza `osd_cmd` al arrancar y lo mata al salir. `osd.py` toma un
+`flock` no bloqueante al arrancar (instancia única): si un daemon se reinicia y
+deja un `osd.py` huérfano, los nuevos salen al no obtener el lock — sin dos
+lectores sobre el mismo FIFO, no quedan overlays pegajosos.
 
 ### El patrón de "generation"
 
@@ -85,6 +91,31 @@ lector se ignora). El daemon lanza `osd_cmd` al arrancar y lo mata al salir.
 
 - un timer de autostop de una grabación ya terminada o cancelada no corta la siguiente;
 - el resultado de una transcripción cuya grabación fue cancelada se descarta silenciosamente (`Cmd::Done` con generación vieja retorna sin tocar nada).
+
+### Dictado por chunks (streaming)
+
+El dictado no es batch: en vez de esperar a soltar el atajo para transcribir todo
+el buffer, `start_recording` lanza un **hilo de streaming** (`stream_worker`) que
+corta el audio por silencios (VAD) y transcribe cada frase mientras sigues
+hablando. Cada frase lista llega como `Cmd::Chunk(gen, texto)` → se inyecta y el
+estado sigue en `Recording`. Al soltar (`Toggle`) o al autostop, solo queda una
+cola corta pendiente → espera casi nula; el hilo la suelta y manda
+`Cmd::StreamEnd(gen, hubo_habla)` → `Idle`.
+
+- **Solo dictado.** El asistente (`assist`) mantiene el camino batch: necesita la
+  pregunta completa antes de mandarla al cerebro.
+- **Control:** campo `stream_ctl: Option<Arc<AtomicU8>>` (RUN=0, FINISH=1,
+  CANCEL=2). `Some` ⇒ streaming activo. `finish_recording` marca FINISH; `Cancel`
+  y `StopAll` marcan CANCEL.
+- **Propiedad del micro (sin doble cierre):** en FINISH el hilo llama
+  `recorder.stop()` (drena la cola + cierra); en CANCEL lo cierra main
+  (`recorder.cancel()`) y el hilo solo sale. `AudioCmd::Take` drena mono 16 kHz
+  **sin** cerrar el stream, para la lectura incremental.
+- VAD y umbrales en `stt::next_segment` (RMS por frames de 30 ms, corte tras
+  ~500 ms de silencio o forzado a ~12 s). Son perillas de calibración.
+
+Detalle y descartes (por qué no streaming real de ventana deslizante):
+[streaming-stt-plan.md](streaming-stt-plan.md).
 
 ## Ciclo completo de un dictado
 
