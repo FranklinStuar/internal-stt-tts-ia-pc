@@ -85,6 +85,25 @@ impl ksni::Tray for SttTray {
             }
             .into(),
             StandardItem {
+                label: "✂ Leer una zona de la pantalla".into(),
+                enabled: !matches!(self.state, TrayState::Busy),
+                activate: Box::new(|t: &mut Self| {
+                    // centinela: assist.py se salta el router (SHORTCUTS) y abre
+                    // el selector de inmediato, sin esperar ~4s al LLM
+                    let _ = t.tx.send(Cmd::Ask("/look".into()));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "🗂 Ver lo guardado".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Cmd::Ask("/notas".into()));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "🗨 Ventana de conversación".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.tx.send(Cmd::OpenChat);
