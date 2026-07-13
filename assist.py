@@ -60,6 +60,8 @@ ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO 
   format = "region" si el usuario quiere ELEGIR/MARCAR/SELECCIONAR una parte de la pantalla, o pide capturar "solo" una zona, "una parte", "un trozo", "los subtítulos", "el pie de la imagen", "lo de abajo/arriba/la derecha", o dice "captura" en presente (aún no la ha hecho) → se abre el selector de región y él marca el área.
   format = "last" si se refiere a una captura que YA hizo ("la última captura", "la que acabo de hacer", "esa imagen").
   Ante la duda, "region": es mejor dejarle marcar la zona que leer la pantalla entera.
+- notes: pide VER/REVISAR todo lo guardado de las capturas: "muéstrame la tabla", "qué tienes guardado", "abre las notas", "quiero revisar todo lo que has leído". Abre una tabla con todas las lecturas. reply = aviso corto.
+- forget: pide BORRAR la ÚLTIMA lectura de captura: "borra la última captura", "elimina lo que acabas de guardar", "olvida esa lectura", "no la quiero aquí". reply = aviso corto.
 - recall: pregunta por datos que ya se leyeron de capturas anteriores: "cuánto era el total de la factura de ayer", "qué decía la pantalla del cliente X", "búscame el RUC que apunté". prompt = la pregunta. Se responde con las notas guardadas.
 - logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, pide revisar los registros/logs, o pide MÁS DETALLES de un error del que le acabas de hablar. No lleva prompt; el handler lee los logs y explica.
 - ask: la petición es ambigua y te falta UN dato para proceder (qué deporte, qué estilo, cuál de varios). reply = la pregunta, corta y directa.
@@ -451,6 +453,83 @@ def read_notes(max_chars=6000):
     return "\n\n---\n\n".join(out) or "(no hay notas guardadas)"
 
 
+# Frases exactas que mandan los botones del tray: acción directa, sin router.
+SHORTCUTS = {
+    "/look": {"action": "look", "format": "region",
+              "prompt": "todos los datos y textos de la imagen"},
+    "/notas": {"action": "notes"},
+}
+
+
+def note_rows():
+    """Lecturas guardadas, más recientes primero: (fecha, petición, imagen, nota, datos)."""
+    rows = []
+    try:
+        lines = CATALOG.read_text().splitlines()
+    except FileNotFoundError:
+        return rows
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if e.get("action") != "look":
+            continue
+        note = Path(e.get("file", ""))
+        if not note.is_file():  # borrada: no la muestres
+            continue
+        body = note.read_text(encoding="utf-8", errors="replace")
+        # el cuerpo va tras la cabecera que escribe save_note (# fecha / Petición / Captura)
+        datos = body.split("\n\n", 2)[-1].strip()
+        rows.append((e.get("ts", "")[:16].replace("T", " "), e.get("question", ""),
+                     e.get("image", ""), str(note), datos))
+    rows.reverse()
+    return rows
+
+
+def notes_index():
+    """Tabla HTML con todo lo leído. Devuelve la ruta (None si no hay nada)."""
+    rows = note_rows()
+    if not rows:
+        return None
+    def esc(s):
+        return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    trs = "\n".join(
+        f"<tr><td class=f>{esc(ts)}</td><td>{esc(q)}</td>"
+        f"<td><a href='file://{esc(img)}'>ver captura</a></td>"
+        f"<td><pre>{esc(datos)}</pre></td>"
+        f"<td><a href='file://{esc(note)}'>nota</a></td></tr>"
+        for ts, q, img, note, datos in rows)
+    html = f"""<!doctype html><meta charset=utf-8><title>Lecturas guardadas</title>
+<style>body{{font:15px system-ui;margin:2rem;background:#faf9f7;color:#1a1a1a}}
+h1{{font-size:1.4rem}}table{{border-collapse:collapse;width:100%}}
+th,td{{border:1px solid #ddd;padding:.5rem .6rem;vertical-align:top;text-align:left}}
+th{{background:#eee}}td.f{{white-space:nowrap;color:#666}}
+pre{{margin:0;white-space:pre-wrap;font:13px ui-monospace;max-height:22rem;overflow:auto}}
+@media(prefers-color-scheme:dark){{body{{background:#1b1b1b;color:#eee}}
+th{{background:#2a2a2a}}th,td{{border-color:#444}}a{{color:#8ab4f8}}}}</style>
+<h1>Lecturas guardadas ({len(rows)})</h1>
+<table><tr><th>Fecha</th><th>Petición</th><th>Captura</th><th>Datos extraídos</th><th></th></tr>
+{trs}</table>"""
+    out = NOTES / "index.html"
+    NOTES.mkdir(parents=True, exist_ok=True)
+    out.write_text(html, encoding="utf-8")
+    return out
+
+
+def forget_last():
+    """Borra la última lectura (nota + línea del catálogo). Devuelve la nota borrada."""
+    rows = note_rows()
+    if not rows:
+        return None
+    note = Path(rows[0][3])
+    note.unlink(missing_ok=True)
+    kept = [l for l in CATALOG.read_text().splitlines()
+            if l.strip() and json.loads(l).get("file") != str(note)]
+    CATALOG.write_text("\n".join(kept) + "\n")
+    return note
+
+
 def save_note(stamp, question, image, text):
     NOTES.mkdir(parents=True, exist_ok=True)
     note = NOTES / f"nota_{stamp}.md"
@@ -481,13 +560,20 @@ def main():
               .replace("{history}", hist_text))
     # el turno del usuario se guarda ya: sobrevive aunque interrumpan lo demás
     remember(history, "usuario", question)
-    raw = chat(system, question, max_tokens=SPOKEN_MAX_TOKENS)
-    m = re.search(r"\{.*\}", raw, re.S)
-    try:
-        r = json.loads(m.group(0)) if m else {}
-    except json.JSONDecodeError as e:
-        log.error("router JSON inválido · raw=%r · %s", raw[:300], e)
-        r = {}
+    raw = ""
+    if question in SHORTCUTS:
+        # botón del tray: ya sabemos qué quiere, saltarse el router (ahorra ~4s
+        # de LLM antes de abrir el selector de región)
+        r = SHORTCUTS[question]
+        log.info("atajo %s → %s", question, r["action"])
+    else:
+        raw = chat(system, question, max_tokens=SPOKEN_MAX_TOKENS)
+        m = re.search(r"\{.*\}", raw, re.S)
+        try:
+            r = json.loads(m.group(0)) if m else {}
+        except json.JSONDecodeError as e:
+            log.error("router JSON inválido · raw=%r · %s", raw[:300], e)
+            r = {}
     action = r.get("action", "chat")
     prompt = r.get("prompt") or question
     reply = r.get("reply") or raw
@@ -659,6 +745,23 @@ def main():
                     "Termina con 'Lo guardé, pregúntame cuando quieras'.",
                     text, max_tokens=SPOKEN_MAX_TOKENS)
                 speak(spoken)
+    elif action == "notes":
+        index = notes_index()
+        if not index:
+            speak("Todavía no he guardado ninguna lectura.")
+        else:
+            n = len(note_rows())
+            subprocess.run(["xdg-open", str(index)], check=False)
+            remember(history, "asistente", f"Abrí la tabla con {n} lecturas guardadas")
+            speak(f"Te abro la tabla. Tengo {n} lecturas guardadas.")
+    elif action == "forget":
+        note = forget_last()
+        if not note:
+            speak("No hay ninguna lectura que borrar.")
+        else:
+            log.info("forget · borrada %s", note)
+            remember(history, "asistente", f"Borré la última lectura ({note.name})")
+            speak("Listo, borré la última lectura. La captura sigue donde estaba.")
     elif action == "recall":
         notify("Simple STT 🗂️", "Buscando en lo que guardé…")
         answer = chat(

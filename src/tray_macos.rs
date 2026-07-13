@@ -45,10 +45,12 @@ pub fn run_daemon() -> Result<()> {
     let toggle_item = MenuItem::new("Empezar a dictar", true, None);
     let cancel_item = MenuItem::new("Cancelar grabación", false, None);
     let look_item = MenuItem::new("Leer una zona de la pantalla", true, None);
+    let notes_item = MenuItem::new("Ver lo guardado", true, None);
     let quit_item = MenuItem::new("Salir", true, None);
     menu.append(&toggle_item)?;
     menu.append(&cancel_item)?;
     menu.append(&look_item)?;
+    menu.append(&notes_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit_item)?;
     let menu_proxy = event_loop.create_proxy();
@@ -81,10 +83,11 @@ pub fn run_daemon() -> Result<()> {
 
     eprintln!("simple-stt listo. Hotkey global o menú del tray para dictar.");
 
-    let (toggle_id, cancel_id, look_id, quit_id) = (
+    let (toggle_id, cancel_id, look_id, notes_id, quit_id) = (
         toggle_item.id().clone(),
         cancel_item.id().clone(),
         look_item.id().clone(),
+        notes_item.id().clone(),
         quit_item.id().clone(),
     );
     event_loop.run(move |event, _, control_flow| {
@@ -100,11 +103,10 @@ pub fn run_daemon() -> Result<()> {
                     } else if id == cancel_id {
                         let _ = tx.send(Cmd::Cancel);
                     } else if id == look_id {
-                        // misma frase que dictada: el router la manda a `look` con selector
-                        let _ = tx.send(Cmd::Ask(
-                            "captura una zona de la pantalla y léeme los datos que haya en ella"
-                                .into(),
-                        ));
+                        // centinela: assist.py se salta el router y abre el selector ya
+                        let _ = tx.send(Cmd::Ask("/look".into()));
+                    } else if id == notes_id {
+                        let _ = tx.send(Cmd::Ask("/notas".into()));
                     } else if id == quit_id {
                         let _ = tx.send(Cmd::Quit);
                     }

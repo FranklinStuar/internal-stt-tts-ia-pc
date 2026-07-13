@@ -38,7 +38,35 @@ def test_save_note():
         assert "1.234,50" in assist.read_notes(), "read_notes ve la nota recién escrita"
 
 
+def test_tabla_y_borrado():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        assist.NOTES = d / "notas"
+        assist.CATALOG = d / "catalog.jsonl"
+
+        for stamp, q, dato in [("20260713_100000", "los totales", "Total: 1.234,50"),
+                               ("20260713_110000", "el RUC", "RUC: 20551234567")]:
+            note = assist.save_note(stamp, q, Path(f"/tmp/{stamp}.png"), dato)
+            assist.log_entry(action="look", question=q, prompt=q,
+                             file=str(note), image=f"/tmp/{stamp}.png")
+
+        html = assist.notes_index().read_text()
+        assert "1.234,50" in html and "20551234567" in html, "la tabla trae las dos lecturas"
+        assert html.index("20551234567") < html.index("1.234,50"), "más reciente primero"
+        assert len(assist.note_rows()) == 2
+
+        borrada = assist.forget_last()  # la del RUC (la última)
+        assert borrada.name == "nota_20260713_110000.md" and not borrada.exists()
+        rows = assist.note_rows()
+        assert len(rows) == 1 and "1.234,50" in rows[0][4], "queda solo la primera"
+        assert "20551234567" not in assist.CATALOG.read_text(), "y sale del catálogo"
+
+        assert assist.forget_last().name == "nota_20260713_100000.md"
+        assert assist.forget_last() is None, "sin notas → None, no revienta"
+
+
 if __name__ == "__main__":
     test_latest_screenshot()
     test_save_note()
+    test_tabla_y_borrado()
     print("ok")
