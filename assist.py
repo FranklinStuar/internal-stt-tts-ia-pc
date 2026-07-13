@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,8 @@ GENERATED = HERE / "generated"
 # ponytail: catálogo JSONL; SQLite cuando no quepa en el prompt del router
 CATALOG = GENERATED / "catalog.jsonl"
 HISTORY = GENERATED / "history.json"
+# datos extraídos de capturas: un markdown por lectura, indexado en el catálogo
+NOTES = GENERATED / "notas"
 # conversaciones caducadas, retomables desde la ventana (chat.py)
 CONVERSATIONS = GENERATED / "conversations"
 HISTORY_TTL = 300  # 5 min sin hablar → conversación nueva (la vieja, al historial)
@@ -46,13 +49,18 @@ _DIM_RE = re.compile(r"(\d{3,4})\s*[xX×]\s*(\d{3,4})")
 _WIDTH_RE = re.compile(r"(\d{3,4})\s*(?:px|p[ií]xeles|pixeles)", re.I)
 
 ROUTER = """Eres el enrutador de un asistente de voz en español. Devuelve SOLO un JSON sin markdown:
-{"action":"chat|search|research|music|image|play|open|logs|ask","prompt":"...","file":"...","format":"...","reply":"..."}
+{"action":"chat|search|research|music|image|play|open|logs|look|recall|ask","prompt":"...","file":"...","format":"...","reply":"..."}
 - search: dato rápido y puntual (clima, hora, un precio, una noticia). prompt = consulta de búsqueda. Se responde hablando en pocas frases.
 - research: pide INVESTIGAR a fondo, un informe, un análisis, comparar opciones, o "investiga/averigua en detalle sobre X". prompt = tema a investigar. reply = aviso corto de que vas a investigar y tarda un momento. format = "web" si pide el resultado "en web"/"como página"/"en html"; si no, "pdf". A diferencia de search, hace varias búsquedas y genera un informe visual (PDF + HTML con gráficas y diagramas).
 - music: pide CREAR una canción o música nueva. prompt = descripción del estilo. reply = aviso corto de que empiezas a generarla y que tardará un par de minutos.
 - image: pide CREAR una imagen o dibujo nuevo. prompt = descripción detallada. reply = aviso corto.
 - play: pide reproducir/escuchar algo que ya está en el catálogo. file = ruta exacta del catálogo. reply = aviso corto.
 - open: pide ver/abrir una carpeta conocida o un archivo del catálogo. file = ruta exacta. reply = aviso corto.
+- look: pide LEER lo que hay en pantalla o en una captura: "mira la captura", "qué dice esta pantalla", "sácame los datos de esa tabla", "captura esta zona y apúntame los totales". prompt = qué datos extraer (si no lo dice, "todos los datos y textos de la imagen"). reply = aviso corto. file = ruta de la imagen SOLO si el usuario nombra una del catálogo; si no, vacío.
+  format = "region" si el usuario quiere ELEGIR/MARCAR/SELECCIONAR una parte de la pantalla, o pide capturar "solo" una zona, "una parte", "un trozo", "los subtítulos", "el pie de la imagen", "lo de abajo/arriba/la derecha", o dice "captura" en presente (aún no la ha hecho) → se abre el selector de región y él marca el área.
+  format = "last" si se refiere a una captura que YA hizo ("la última captura", "la que acabo de hacer", "esa imagen").
+  Ante la duda, "region": es mejor dejarle marcar la zona que leer la pantalla entera.
+- recall: pregunta por datos que ya se leyeron de capturas anteriores: "cuánto era el total de la factura de ayer", "qué decía la pantalla del cliente X", "búscame el RUC que apunté". prompt = la pregunta. Se responde con las notas guardadas.
 - logs: el usuario pregunta por qué falló o no funcionó algo, qué salió mal, el origen de un error, pide revisar los registros/logs, o pide MÁS DETALLES de un error del que le acabas de hablar. No lleva prompt; el handler lee los logs y explica.
 - ask: la petición es ambigua y te falta UN dato para proceder (qué deporte, qué estilo, cuál de varios). reply = la pregunta, corta y directa.
 - chat: todo lo demás. reply = la respuesta hablada: máximo cuatro frases, sin markdown, sin listas, sin URLs.
@@ -360,6 +368,98 @@ def known_folders():
     return "\n".join(f"- {k}: {v}" for k, v in folders.items())
 
 
+# captura más nueva que esto = "la que acabo de hacer"; más vieja, se pide una nueva
+SHOT_MAX_AGE = 600  # 10 min
+SHOT_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+MACOS = sys.platform == "darwin"
+
+
+def shots_dir():
+    """Dónde caen las capturas del sistema. macOS: Escritorio (o la ruta que el
+    usuario haya puesto en com.apple.screencapture). Linux: carpeta de imágenes."""
+    if MACOS:
+        loc = subprocess.run(["defaults", "read", "com.apple.screencapture", "location"],
+                             capture_output=True, text=True).stdout.strip()
+        d = Path(loc).expanduser() if loc else Path.home() / "Desktop"
+        return d if d.is_dir() else None
+    pics = subprocess.run(["xdg-user-dir", "PICTURES"],
+                          capture_output=True, text=True).stdout.strip()
+    return Path(pics) if pics and pics != str(Path.home()) else None
+
+
+def latest_screenshot(folder=None, max_age=SHOT_MAX_AGE, now=None):
+    """Captura reciente de la carpeta de screenshots (o None si no hay o es vieja)."""
+    folder = folder or shots_dir()
+    if not folder:
+        return None
+    folder = Path(folder)
+    shots = [p for p in folder.rglob("*")
+             if p.suffix.lower() in SHOT_EXTS and p.is_file()]
+    if not shots:
+        return None
+    newest = max(shots, key=lambda p: p.stat().st_mtime)
+    age = (now or time.time()) - newest.stat().st_mtime
+    return newest if age <= max_age else None
+
+
+def grab_region(out):
+    """Selector de región del sistema (bloquea hasta que el usuario marca la zona).
+    macOS: screencapture -i (necesita permiso de Grabación de pantalla).
+    Linux/KDE: spectacle. Devuelve la ruta, o None si canceló o falló."""
+    cmd = (["screencapture", "-i", "-x", str(out)] if MACOS
+           else ["spectacle", "-b", "-n", "-r", "-o", str(out)])
+    try:
+        subprocess.run(cmd, check=False, timeout=180)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        log.error("captura de región falló (%s): %s", cmd[0], e)
+        return None
+    # cancelar deja el archivo sin crear (macOS) o vacío (spectacle)
+    return out if out.exists() and out.stat().st_size else None
+
+
+VISION_SYS = (
+    "Extrae la información de esta captura de pantalla en español. Transcribe los "
+    "datos TAL CUAL aparecen (nombres, cifras, fechas, códigos, totales), sin "
+    "inventar ni redondear. Si hay una tabla, devuélvela como tabla markdown. "
+    "No describas el diseño ni los colores; solo los datos.\n"
+    "Lo que se necesita: "
+)
+
+
+def vision(image, prompt):
+    """VLM de MiniMax sobre una imagen. Devuelve el texto extraído ('' si falla)."""
+    raw = mmx("vision", "describe", "--image", str(image),
+              "--prompt", VISION_SYS + prompt, timeout=180)
+    try:  # vision responde JSON aunque el resto de comandos den texto plano
+        return json.loads(raw).get("content", "").strip()
+    except json.JSONDecodeError:
+        return raw
+
+
+def read_notes(max_chars=6000):
+    """Notas de capturas, más recientes primero, hasta llenar el tope."""
+    notes = sorted(NOTES.glob("*.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+    out, used = [], 0
+    for f in notes:
+        block = f.read_text(encoding="utf-8", errors="replace")[: max_chars - used]
+        out.append(block)
+        used += len(block)
+        if used >= max_chars:
+            break
+    return "\n\n---\n\n".join(out) or "(no hay notas guardadas)"
+
+
+def save_note(stamp, question, image, text):
+    NOTES.mkdir(parents=True, exist_ok=True)
+    note = NOTES / f"nota_{stamp}.md"
+    note.write_text(
+        f"# {hoy_es(con_hora=True)}\n\nPetición: {question}\nCaptura: {image}\n\n{text}\n",
+        encoding="utf-8")
+    return note
+
+
 def main():
     question = sys.stdin.read().strip()
     if not question:
@@ -526,6 +626,51 @@ def main():
                       refined[:300], out)
             speak("Falló la generación de la imagen.")
             remember(history, "asistente", f"Falló la imagen ({prompt}): no se creó el archivo")
+    elif action == "look":
+        if file and Path(file).is_file():
+            shot = Path(file)
+        elif (r.get("format") or "").lower() == "region":
+            shot = None  # pidió marcar la zona: nunca reutilizar una captura vieja
+        else:
+            shot = latest_screenshot()
+        if not shot:  # sin imagen fresca (o la quiso elegir): que marque la región
+            notify("Simple STT ✂️", "Marca la zona que quieres que lea…")
+            shot = grab_region(GENERATED / f"captura_{stamp}.png")
+        if not shot:
+            log.error("look sin imagen · file=%r", file)
+            speak("No pude tomar la captura.")
+        else:
+            notify("Simple STT 👁️", f"Leyendo {shot.name}…")
+            log.info("look · imagen=%s · pide=%r", shot, prompt[:120])
+            text = vision(shot, prompt)
+            if not text:
+                log.error("look vision vacío · imagen=%s", shot)
+                speak("No pude leer la captura. Pregúntame por los registros si quieres el detalle.")
+                remember(history, "asistente", f"Falló la lectura de {shot.name}")
+            else:
+                note = save_note(stamp, question, shot, text)
+                log_entry(action="look", question=question, prompt=prompt,
+                          file=str(note), image=str(shot))
+                remember(history, "asistente", f"Leí {shot.name}:\n{text[:1500]}")
+                # ponytail: extracción corta se lee tal cual; larga, resumen hablado
+                spoken = text if len(text) < 500 else chat(
+                    "Resume estos datos extraídos de una captura en máximo cuatro frases, "
+                    "español hablado, sin markdown ni listas. Di las cifras clave. "
+                    "Termina con 'Lo guardé, pregúntame cuando quieras'.",
+                    text, max_tokens=SPOKEN_MAX_TOKENS)
+                speak(spoken)
+    elif action == "recall":
+        notify("Simple STT 🗂️", "Buscando en lo que guardé…")
+        answer = chat(
+            "Eres asistente de voz. Responde SOLO con lo que digan estas notas "
+            "(datos que leíste antes de capturas de pantalla). Español hablado, "
+            "máximo cuatro frases, sin markdown ni listas. Di las cifras exactas, "
+            "no las redondees. Si el dato no está en las notas, dilo claramente.",
+            f"Notas:\n{read_notes()}\n\nPregunta: {question}",
+            max_tokens=SPOKEN_MAX_TOKENS)
+        remember(history, "asistente", answer or "No encontré ese dato.")
+        log_entry(action="chat", question=question, reply=answer)
+        speak(answer or "No encontré ese dato en lo que guardé.")
     elif action == "logs":
         notify("Simple STT 🩺", "Revisando registros…")
         answer = chat(

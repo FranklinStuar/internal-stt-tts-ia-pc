@@ -85,6 +85,19 @@ impl ksni::Tray for SttTray {
             }
             .into(),
             StandardItem {
+                label: "✂ Leer una zona de la pantalla".into(),
+                enabled: !matches!(self.state, TrayState::Busy),
+                activate: Box::new(|t: &mut Self| {
+                    // misma frase que dictada: el router la manda a `look` con selector
+                    let _ = t.tx.send(Cmd::Ask(
+                        "captura una zona de la pantalla y léeme los datos que haya en ella"
+                            .into(),
+                    ));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "🗨 Ventana de conversación".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.tx.send(Cmd::OpenChat);
